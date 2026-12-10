@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bots } from '../site/community.js';
+import { bannerStyle, portrait } from '../site/portrait.js';
 import {
   alerts, communityWave, feed, getAccount, indexActivity, newState, publish, recordAction, toggleAction, trending,
 } from '../site/simulation.js';
@@ -46,6 +47,9 @@ test('a population of 1,000 has stable distinct accounts and attributable activi
   assert.equal(new Set(bots.map(bot => bot.id)).size, 1000);
   assert.equal(new Set(bots.map(bot => bot.handle)).size, 1000);
   assert.ok(bots.every(bot => bot.bio && bot.topics.length));
+  const illustrated = bots.filter(bot => bot.art === 'illustrated');
+  assert.equal(new Set(illustrated.map(bot => portrait(bot.avatar))).size, illustrated.length);
+  assert.equal(new Set(illustrated.map(bot => bannerStyle(bot.avatar))).size, illustrated.length);
 
   const state = newState(now);
   const initial = state.actions.length;

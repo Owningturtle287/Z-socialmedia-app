@@ -384,13 +384,13 @@ svg { flex: 0 0 auto; vertical-align: middle; }
 .avatar-illustrated svg { display: block; width: 100%; height: 100%; }
 .profile-banner-illustrated {
   background: linear-gradient(var(--banner-angle), var(--banner-ink), transparent 55%),
-    radial-gradient(ellipse at 82% 44%, var(--banner-accent), transparent 55%), var(--banner-base);
+    radial-gradient(ellipse at var(--banner-glow), var(--banner-accent), transparent 55%), var(--banner-base);
 }
 .profile-banner-illustrated::before {
   inset: -35% 0;
   aspect-ratio: auto;
   transform: none;
-  background: repeating-linear-gradient(var(--banner-angle), #fff0 0 17px, #fff4 18px 19px, #fff0 20px 32px);
+  background: repeating-linear-gradient(var(--banner-angle), #fff0 0 var(--banner-stripe), #fff4 var(--banner-stripe) calc(var(--banner-stripe) + 1px), #fff0 calc(var(--banner-stripe) + 1px) calc(var(--banner-stripe) + 13px));
   mask-image: linear-gradient(to right, #0000, #000b);
 }
 .people-directory, .people-pagination { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 13px 21px; }

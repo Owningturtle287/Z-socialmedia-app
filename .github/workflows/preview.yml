@@ -18,7 +18,9 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
+    env:
+      ONNXRUNTIME_NODE_INSTALL_CUDA: skip
     permissions:
       contents: read
       models: read
@@ -29,12 +31,20 @@ jobs:
           node-version: '22'
       - run: npm ci
       - run: npm test
+      - name: Cache the public-reactions fallback model
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@v4
+        with:
+          path: .cache/z-world-model
+          key: z-world-qwen-1-5b-onnx-q4-v1
       - name: Refresh real headlines and bot posts
         if: github.ref == 'refs/heads/main'
         run: npm run news
         env:
           Z_PREVIOUS_WORLD: https://owningturtle287.github.io/Z-socialmedia-app/world.json
           Z_MODELS_TOKEN: ${{ github.token }}
+          Z_LOCAL_GENERATOR: '1'
+          Z_MODEL_CACHE: .cache/z-world-model
       - run: npm run build
       - uses: actions/upload-artifact@v4
         with:

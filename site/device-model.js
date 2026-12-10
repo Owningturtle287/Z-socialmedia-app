@@ -1,5 +1,5 @@
 const moduleUrl = 'https://cdn.jsdelivr.net/npm/@mlc-ai/web-llm@0.2.89/+esm';
-const modelId = 'Qwen2.5-3B-Instruct-q4f16_1-MLC';
+
 
 const workerCode = `
   self.addEventListener('message', async event => {
@@ -33,12 +33,19 @@ export async function loadDeviceModel(progress) {
 }
 
 async function initialize(progress) {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('This device does not have an available WebGPU adapter.');
+  const precision = adapter.features.has('shader-f16') ? 'f16' : 'f32';
+  const modelId = 'Qwen2.5-3B-Instruct-q4' + precision + '_1-MLC';
   const { CreateWebWorkerMLCEngine, prebuiltAppConfig } = await import(moduleUrl);
   const entry = prebuiltAppConfig.model_list.find(record => record.model_id === modelId);
   if (!entry) throw new Error('The on-device model is unavailable.');
   const url = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
-  worker = new Worker(url, { type: 'module' });
-  URL.revokeObjectURL(url);
+  try {
+    worker = new Worker(url, { type: 'module' });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
   const activeWorker = worker;
   await new Promise((resolve, reject) => {
     const startup = setTimeout(() => reject(new Error('The model worker timed out.')), 20000);

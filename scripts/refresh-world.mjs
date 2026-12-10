@@ -45,8 +45,38 @@ function selectStories(stories, priorPosts) {
     .sort((a, b) => b.publishedAt - a.publishedAt);
 }
 
+async function callGitHubModels(messages) {
+  if (!token) return [];
+  try {
+    const response = await fetch('https://models.github.ai/inference/chat/completions', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + token,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      body: JSON.stringify({
+        model, messages, temperature: 0.85, max_tokens: 1200,
+        response_format: { type: 'json_object' },
+      }),
+      signal: AbortSignal.timeout(45000),
+    });
+    if (!response.ok || !response.headers.get('content-type')?.includes('application/json')) {
+      console.warn('GitHub Models returned no JSON completion. HTTP status:', response.status);
+      return [];
+    }
+    const result = await response.json();
+    const json = readJson(result.choices?.[0]?.message?.content ?? '');
+    return Array.isArray(json?.posts) ? json.posts : [];
+  } catch (error) {
+    console.warn('GitHub Models could not complete the batch:', error.name);
+    return [];
+  }
+}
+
 async function generate(stories, priorPosts) {
-  if (!token || !stories.length) return [];
+  if (!stories.length) return [];
   const batchSeed = Math.floor(now / 3600000) % 100000;
   const assignments = aroundNews(stories, { seed: batchSeed }).map(({ story, bot }, index) => ({
     index: index + 1, story, author: { id: bot.id, ...agentPersona(bot) },
@@ -67,47 +97,35 @@ async function generate(stories, priorPosts) {
       content: JSON.stringify({ publicationDate: new Date(now).toISOString(), assignments, recentTimeline: history }),
     },
   ];
-  try {
-    const response = await fetch('https://models.github.ai/inference/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: 'Bearer ' + token,
-        'Content-Type': 'application/json',
-        'X-GitHub-Api-Version': '2022-11-28',
-      },
-      body: JSON.stringify({
-        model, messages, temperature: 0.85, max_tokens: 1200,
-        response_format: { type: 'json_object' },
-      }),
-      signal: AbortSignal.timeout(45000),
-    });
-    if (!response.ok) {
-      console.warn('GitHub Models did not publish a new batch. HTTP status:', response.status);
-      return [];
+  let entries = await callGitHubModels(messages);
+  let provider = 'GitHub Models';
+  if (!entries.length && process.env.Z_LOCAL_GENERATOR === '1') {
+    try {
+      const { runLocalGenerator } = await import('./local-generator.mjs');
+      entries = await runLocalGenerator(assignments);
+      provider = 'Qwen2.5 local inference';
+    } catch (error) {
+      console.warn('The local generator could not complete the batch:', error.message);
     }
-    const result = await response.json();
-    const json = readJson(result.choices?.[0]?.message?.content ?? '');
-    const generated = [];
-    const used = new Set();
-    const existingText = new Set(priorPosts.map(post => post.text.toLowerCase()));
-    for (const entry of Array.isArray(json?.posts) ? json.posts : []) {
-      const assignment = assignments.find(item => item.index === entry?.index);
-      const text = cleanCopy(entry?.text);
-      if (!assignment || used.has(assignment.index) || !text || existingText.has(text.toLowerCase())) continue;
-      if (assignment.story.title.toLowerCase() === text.toLowerCase()) continue;
-      const id = createHash('sha256').update(assignment.story.id + assignment.author.id + text).digest('hex').slice(0, 21);
-      generated.push({
-        id: 'z-' + id, author: assignment.author.id, topic: assignment.story.topic, source: assignment.story,
-        text, time: now - (generated.length + 1) * 9000,
-      });
-      used.add(assignment.index);
-      existingText.add(text.toLowerCase());
-    }
-    return generated;
-  } catch (error) {
-    console.warn('GitHub Models could not complete the batch:', error.name);
-    return [];
   }
+  const generated = [];
+  const used = new Set();
+  const existingText = new Set(priorPosts.map(post => post.text.toLowerCase()));
+  for (const entry of entries) {
+    const assignment = assignments.find(item => item.index === entry?.index);
+    const text = cleanCopy(entry?.text);
+    if (!assignment || used.has(assignment.index) || !text || existingText.has(text.toLowerCase())) continue;
+    if (assignment.story.title.toLowerCase() === text.toLowerCase()) continue;
+    const id = createHash('sha256').update(assignment.story.id + assignment.author.id + text).digest('hex').slice(0, 21);
+    generated.push({
+      id: 'z-' + id, author: assignment.author.id, topic: assignment.story.topic, source: assignment.story,
+      text, time: now - (generated.length + 1) * 9000,
+    });
+    used.add(assignment.index);
+    existingText.add(text.toLowerCase());
+  }
+  if (generated.length) console.log('Generated public reactions with ' + provider + '.');
+  return generated;
 }
 
 const [previous, incoming] = await Promise.all([readPrior(), readHeadlines()]);
