@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { bots } from '../site/community.js';
 import { bannerStyle, portrait } from '../site/portrait.js';
 import {
-  alerts, communityWave, feed, getAccount, indexActivity, newState, publish, recordAction, toggleAction, trending,
+  advanceCommunity, alerts, feed, getAccount, indexActivity, newState, openCommunityVisit, publish, recordAction,
+  releasePost, reservePost, toggleAction, trending,
 } from '../site/simulation.js';
 
 const now = Date.UTC(2026, 11, 10, 12);
@@ -50,14 +51,46 @@ test('a population of 1,000 has stable distinct accounts and attributable activi
   const illustrated = bots.filter(bot => bot.art === 'illustrated');
   assert.equal(new Set(illustrated.map(bot => portrait(bot.avatar))).size, illustrated.length);
   assert.equal(new Set(illustrated.map(bot => bannerStyle(bot.avatar))).size, illustrated.length);
+});
 
+test('a bot must finish its visit before it can open another post', () => {
   const state = newState(now);
+  const sessions = new Map();
+  const random = () => 0;
   const initial = state.actions.length;
-  communityWave(state, 24, { time: now, random: () => 0.45 });
-  assert.ok(state.actions.length > initial);
-  assert.ok(state.actions.slice(initial).every(action => getAccount(action.actor)?.bot));
-  const views = state.actions.filter(action => action.kind === 'view');
-  assert.equal(views.length, new Set(views.map(({ actor, target }) => actor + '/' + target)).size);
+  const visit = openCommunityVisit(state, sessions, { time: now, random });
+  assert.ok(visit && getAccount(visit.actor).bot);
+  assert.equal(openCommunityVisit(state, sessions, { time: now, random }), null);
+  assert.equal(reservePost(sessions, visit.actor, 'p2'), null);
+  assert.equal(advanceCommunity(state, sessions, { time: visit.seenAt - 1, random }), false);
+  assert.equal(state.actions.length, initial);
+  assert.equal(advanceCommunity(state, sessions, { time: visit.seenAt, random }), true);
+  assert.deepEqual(state.actions.slice(initial).map(({ kind, target }) => [kind, target]), [['view', visit.post]]);
+  assert.equal(advanceCommunity(state, sessions, { time: visit.reactAt, random }), true);
+  const events = state.actions.slice(initial);
+  assert.ok(events.some(({ kind, target, actor, time }) =>
+    kind === 'repost' && target === visit.post && actor === visit.actor && time > visit.seenAt));
+  assert.equal(sessions.get(visit.actor), visit);
+
+  advanceCommunity(state, sessions, { time: visit.leaveAt, random });
+  assert.equal(sessions.has(visit.actor), false);
+  const next = openCommunityVisit(state, sessions, { time: visit.leaveAt, random });
+  assert.equal(next.actor, visit.actor);
+  assert.notEqual(next.post, visit.post);
+  releasePost(sessions, visit);
+  assert.equal(sessions.get(next.actor), next);
+});
+
+test('a model reservation prevents a simultaneous browsing visit', () => {
+  const state = newState(now);
+  const sessions = new Map();
+  const model = reservePost(sessions, bots[0].id, 'p1');
+  assert.ok(model);
+  assert.equal(openCommunityVisit(state, sessions, { time: now, random: () => 0 }), null);
+  assert.equal(advanceCommunity(state, sessions, { time: now + 10000 }), false);
+  assert.equal(sessions.get(model.actor), model);
+  releasePost(sessions, model);
+  assert.ok(openCommunityVisit(state, sessions, { time: now, random: () => 0 }));
 });
 
 test('trending excludes stale activity', () => {

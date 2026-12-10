@@ -146,7 +146,24 @@ svg { flex: 0 0 auto; vertical-align: middle; }
 .attachment { position: relative; margin: 5px 0 12px; }
 .attachment img { max-height: 220px; border-radius: 11px; object-fit: contain; }
 .attachment .icon-button { position: absolute; top: 6px; left: 6px; background: #111d; color: white; }
-.pending-button { width: 100%; color: var(--accent-text); background: var(--tint); border: 0; border-bottom: 1px solid var(--border); padding: 10px; font-size: 13px; font-weight: 650; }
+html.home-feed { overscroll-behavior-y: none; }
+.feed-controls { display: flex; align-items: center; gap: 7px; }
+.pending-button {
+  color: var(--accent-text); background: var(--tint); border: 1px solid var(--border-strong);
+  border-radius: 7px; padding: 5px 7px; font-size: 11px; font-weight: 650; white-space: nowrap;
+}
+.feed-refresh-status {
+  position: absolute; z-index: 1; top: calc(100% + 5px); left: 50%; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 7px; padding: 6px 10px; width: max-content;
+  color: var(--accent-text); background: var(--raised); border: 1px solid var(--border-strong);
+  border-radius: 18px; box-shadow: var(--shadow); font-size: 12px; pointer-events: none;
+}
+@keyframes refresh-spin { to { transform: rotate(360deg); } }
+.feed-refresh-status.refreshing svg { animation: refresh-spin .85s linear infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .feed-refresh-status.refreshing svg { animation: none; }
+}
+.view-accounts > div + div { border-top: 1px solid var(--border); }
 .pending-button:hover { background: var(--hover); }
 
 .post { padding: 16px 21px 10px; border-bottom: 1px solid var(--border); }

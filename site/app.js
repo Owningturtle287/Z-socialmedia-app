@@ -1,7 +1,7 @@
 import { bots, topics, visitor } from './community.js';
 import {
-  alerts, communityWave, feed, getAccount, getPost, getTopic, hasAction, indexActivity, limit,
-  newState, publish, recordAction, toggleAction, trending,
+  advanceCommunity, alerts, feed, getAccount, getPost, getTopic, hasAction, indexActivity, limit,
+  newState, openCommunityVisit, publish, recordAction, releasePost, reservePost, toggleAction, trending,
 } from './simulation.js';
 import { icon } from './icons.js';
 import { bannerStyle, portrait } from './portrait.js';
@@ -34,7 +34,12 @@ let snapshot = initWorld();
 let modelState = { status: 'idle', progress: 0, error: '' };
 let modelBusy = false;
 let requestedReplies = [];
-let automaticTurn = 0;
+const sessions = new Map();
+let nextVisit = 0;
+let nextModelTurn = Date.now() + 32000;
+let lastMovement = 0;
+let lastTrendSync = 0;
+let saveTimer;
 let activity = indexActivity(state);
 let route = readRoute();
 let search = route[0] === 'explore' ? route[1] ?? '' : '';
@@ -42,7 +47,13 @@ let composeDraft = '';
 let composeMedia = null;
 let postMenu = null;
 let toastTimer;
-let pending = [];
+const pending = new Set();
+let refreshInFlight = false;
+let lastRefresh = 0;
+let wasDownFeed = false;
+let topWheelAt = 0;
+let pullStart = null;
+let pullDistance = 0;
 let storageWarning = false;
 let previousRoute = '#home';
 
@@ -67,7 +78,10 @@ function initWorld() {
   }
 }
 
-function save() {
+function save({ flush = false } = {}) {
+  clearTimeout(saveTimer);
+  saveTimer = undefined;
+  if (!flush && !tabActive()) return true;
   try {
     localStorage.setItem(storageKey, JSON.stringify(state));
     storageWarning = false;
@@ -77,6 +91,10 @@ function save() {
     storageWarning = true;
     return false;
   }
+}
+
+function scheduleSave() {
+  saveTimer ??= setTimeout(save, 850);
 }
 
 function esc(value = '') {
@@ -250,7 +268,7 @@ function action(kind, glyph, label, post, stats) {
   const active = isToggle && stats[kind].some(entry => entry.actor === visitor.id);
   const title = kind === 'view' ? 'View accounts that saw this post' : (active ? 'Undo ' + label.toLowerCase() : label);
   return '<button type="button" class="post-action ' + kind + (active ? ' pressed' : '') +
-    '" data-action="' + kind + '" data-id="' + post.id + '" title="' + title +
+    '" data-action="' + kind + '" data-id="' + post.id + '" data-count="' + tally + '" title="' + title +
     '" aria-label="' + title + (['reply', 'repost', 'view', 'like'].includes(kind) ? ', ' + tally : '') + '"' +
     (isToggle ? ' aria-pressed="' + active + '"' : '') + '>' + icon(glyph, 18) +
     (kind === 'view' || (tally && kind !== 'bookmark') ? '<span>' + tally + '</span>' : '') + '</button>';
@@ -309,24 +327,75 @@ function attachmentHtml(media) {
   return '<img src="' + esc(media) + '" alt="Image attachment preview">' + button('close', 'Remove image', 'remove-image');
 }
 
-function renderHome() {
-  const tab = route[1] === 'following' ? 'following' : 'for-you';
-  const items = feed(state, tab === 'following').filter(({ post }) => !pending.includes(post.id));
-  if (tab === 'for-you' && items.length > 3) {
+function homePosts() {
+  const following = route[1] === 'following';
+  const items = feed(state, following).filter(({ post }) => !pending.has(post.id));
+  if (!following && items.length > 3) {
     const firstNews = items.findIndex(({ post }) => post.source && Date.now() - post.time < 48 * 3600000);
     if (firstNews > 2) items.splice(2, 0, ...items.splice(firstNews, 1));
   }
-  return header('Home', { aside: liveBadge() }) + links([
-    ['For you', '#home', 'for-you'], ['Following', '#home/following', 'following'],
-  ], tab) + composer() + '<div id="pending-posts">' + pendingButton() + '</div>' +
-    (items.length ? items.map(({ post, reposter }) => postCard(post, { reposter })).join('') :
-      empty('user', 'Find your people', 'Follow a few accounts to see their posts here.', '<a class="secondary" href="#people">Browse profiles</a>'));
+  return items.length ? items.map(({ post, reposter }) => postCard(post, { reposter })).join('') :
+    empty('user', 'Find your people', 'Follow a few accounts to see their posts here.', '<a class="secondary" href="#people">Browse profiles</a>');
 }
 
-function pendingButton() {
-  if (!pending.length) return '';
-  const count = pending.length;
-  return '<button type="button" class="pending-button" data-action="show-pending">Show ' + numberOf(count, 'new post') + '</button>';
+function renderHome() {
+  const tab = route[1] === 'following' ? 'following' : 'for-you';
+  const controls = '<div class="feed-controls"><button type="button" class="pending-button" data-action="feed-refresh"' +
+    (pending.size ? '' : ' hidden') + '>' + numberOf(pending.size, 'new post') + '</button>' + liveBadge() +
+    '</div><div id="feed-refresh-status" class="feed-refresh-status" role="status" aria-live="polite" hidden>' +
+    icon('refresh', 16) + '<span></span></div>';
+  return header('Home', { aside: controls }) + links([
+    ['For you', '#home', 'for-you'], ['Following', '#home/following', 'following'],
+  ], tab) + composer() + '<div id="home-posts">' + homePosts() + '</div>';
+}
+
+function updatePending() {
+  const button = main.querySelector('.pending-button');
+  if (!button) return;
+  button.hidden = !pending.size;
+  button.textContent = numberOf(pending.size, 'new post');
+  button.setAttribute('aria-label', 'Refresh feed, ' + button.textContent);
+}
+
+function paintRefresh(message, loading = false) {
+  const status = main.querySelector('#feed-refresh-status');
+  if (!status) return;
+  status.hidden = !message;
+  status.classList.toggle('refreshing', loading);
+  status.querySelector('span').textContent = message;
+}
+
+function repaintHomeFeed() {
+  const container = main.querySelector('#home-posts');
+  if (!container) return;
+  pending.clear();
+  updatePending();
+  activity = indexActivity(state);
+  container.innerHTML = homePosts();
+  observePosts();
+}
+
+async function refreshFeed({ scroll = false } = {}) {
+  const now = Date.now();
+  if (route[0] !== 'home' || dialog.open || refreshInFlight || now - lastRefresh < 1400) return;
+  if (scroll) window.scrollTo(0, 0);
+  const currentRoute = route;
+  lastRefresh = now;
+  refreshInFlight = true;
+  wasDownFeed = false;
+  pullStart = null;
+  const focusedButton = document.activeElement.matches('.pending-button');
+  repaintHomeFeed();
+  if (focusedButton) main.focus({ preventScroll: true });
+  paintRefresh('Refreshing feed…', true);
+  await loadNews();
+  refreshInFlight = false;
+  if (route !== currentRoute) return;
+  if (pending.size && window.scrollY <= 3 && !dialog.open) repaintHomeFeed();
+  paintRefresh('Feed updated');
+  setTimeout(() => {
+    if (!refreshInFlight && route === currentRoute && pullStart === null) paintRefresh('');
+  }, 950);
 }
 
 function headlineCard(story, compact = false) {
@@ -525,11 +594,9 @@ function renderSettings() {
       '" aria-pressed="' + (state.theme === value) + '"><span class="theme-sample"><i></i><i></i><i></i></span><span class="theme-title">' +
       icon(glyph, 18) + label + (state.theme === value ? icon('check', 17) : '') + '</span></button>').join('') + '</div></section>' +
     '<section><div class="section-head"><h2>Simulation</h2></div><div class="setting-row"><div><strong>Automatic bot activity</strong>' +
-    '<p>Community members browse and react while Z is visible.</p></div><button type="button" role="switch" aria-label="Automatic bot activity" aria-checked="' +
+    '<p>Community members browse and react while this tab is active.</p></div><button type="button" role="switch" aria-label="Automatic bot activity" aria-checked="' +
     state.running + '" class="switch" data-action="running"><span></span></button></div><div id="model-controls">' + modelControls() +
-    '</div><div class="setting-row"><div><strong>Advance the simulation</strong>' +
-    '<p>Let a new group browse. If the model is ready, one bot can also decide how to join in.</p></div><button type="button" class="secondary" data-action="step">' +
-    icon('play', 15) + ' Run a round</button></div></section><section><div class="section-head"><h2>About Z</h2></div><p class="muted">' +
+    '</div></section><section><div class="section-head"><h2>About Z</h2></div><p class="muted">' +
     'Public headlines and AI-written news reactions are refreshed by GitHub Actions. Your posts, preferences and community activity are stored in this browser.' +
     '</p></section></div>';
 }
@@ -551,6 +618,7 @@ function render({ restoreFocus = false } = {}) {
   const root = rail.contains(focused) ? rail : main.contains(focused) ? main : null;
   activity = indexActivity(state);
   document.documentElement.dataset.theme = state.theme;
+  document.documentElement.classList.toggle('home-feed', route[0] === 'home');
   document.querySelector('meta[name="theme-color"]').content = state.theme === 'light' ? '#f7f7f0' : '#101110';
   renderNavigation();
   main.innerHTML = (pages[route[0]] ?? missing)();
@@ -562,58 +630,127 @@ function render({ restoreFocus = false } = {}) {
   }
 }
 
-const exposureTimers = new Map();
+const visiblePosts = new Set();
+let focusedPost = null;
+let dwellTimer;
+let attentionFrame;
 const observer = new IntersectionObserver(entries => {
   for (const entry of entries) {
-    const element = entry.target;
-    clearTimeout(exposureTimers.get(element));
-    exposureTimers.delete(element);
-    if (!entry.isIntersecting || entry.intersectionRatio < 0.35 || document.hidden || dialog.open) continue;
-    const id = element.dataset.postId;
-    if (hasAction(state, 'view', visitor.id, id) || getPost(state, id)?.author === visitor.id) continue;
-    const timeout = setTimeout(() => {
-      exposureTimers.delete(element);
-      if (document.hidden || dialog.open || !element.isConnected) return;
-      if (recordAction(state, 'view', visitor.id, id, Date.now())) {
-        save();
-        syncBadges();
-      }
-    }, 650);
-    exposureTimers.set(element, timeout);
+    if (entry.isIntersecting && entry.target.isConnected) visiblePosts.add(entry.target);
+    else visiblePosts.delete(entry.target);
   }
-}, { threshold: 0.35 });
+  queueAttention();
+});
+
+function tabActive() {
+  return !document.hidden && document.hasFocus();
+}
+
+function visiblePostId() {
+  return dialog.open ? dialog.dataset.viewsPost ?? null : focusedPost?.dataset.postId;
+}
+
+function primaryPost() {
+  if (!tabActive() || dialog.open) return null;
+  const top = main.querySelector('.page-head')?.getBoundingClientRect().bottom ?? 0;
+  const navTop = mobileNav.offsetHeight ? mobileNav.getBoundingClientRect().top : window.innerHeight;
+  const center = top + (navTop - top) * 0.43;
+  let best = null;
+  let bestDistance = Infinity;
+  for (const element of visiblePosts) {
+    if (!element.isConnected) continue;
+    const bounds = element.getBoundingClientRect();
+    const low = Math.max(bounds.top, top);
+    const high = Math.min(bounds.bottom, navTop);
+    if (high - low < Math.min(bounds.height * 0.4, (navTop - top) * 0.33)) continue;
+    const distance = Math.abs(center - (low + high) / 2);
+    if (distance < bestDistance) {
+      best = element;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
+function focusPost(element) {
+  if (element === focusedPost) return;
+  clearTimeout(dwellTimer);
+  focusedPost = element;
+  if (!element) return;
+  const id = element.dataset.postId;
+  if (getPost(state, id)?.author === visitor.id || hasAction(state, 'view', visitor.id, id)) return;
+  dwellTimer = setTimeout(() => {
+    if (focusedPost !== element || primaryPost() !== element) return;
+    if (recordAction(state, 'view', visitor.id, id, Date.now())) {
+      scheduleSave();
+      syncBadges();
+    }
+  }, 700);
+}
+
+function queueAttention() {
+  if (attentionFrame !== undefined) return;
+  attentionFrame = requestAnimationFrame(() => {
+    attentionFrame = undefined;
+    focusPost(primaryPost());
+  });
+}
 
 function observePosts() {
   observer.disconnect();
-  for (const timeout of exposureTimers.values()) clearTimeout(timeout);
-  exposureTimers.clear();
+  visiblePosts.clear();
+  focusPost(null);
   main.querySelectorAll('[data-post-id]').forEach(element => observer.observe(element));
 }
 
 function syncBadges() {
   activity = indexActivity(state);
-  main.querySelectorAll('.post-action[data-action]').forEach(control => {
+  main.querySelectorAll('.post-action[data-count]').forEach(control => {
     const kind = control.dataset.action;
-    if (!['view', 'repost', 'reply', 'like'].includes(kind)) return;
-    const count = activity.get(control.dataset.id)[kind].length;
-    control.querySelector('span')?.remove();
-    if (count || kind === 'view') {
-      const text = document.createElement('span');
-      text.textContent = count;
-      control.append(text);
+    if (!['view', 'repost', 'reply', 'like', 'bookmark'].includes(kind)) return;
+    const records = activity.get(control.dataset.id)?.[kind];
+    if (!records) return;
+    const count = records.length;
+    const oldCount = Number(control.dataset.count);
+    if (control.hasAttribute('aria-pressed')) {
+      const pressed = records.some(entry => entry.actor === visitor.id);
+      control.classList.toggle('pressed', pressed);
+      control.setAttribute('aria-pressed', String(pressed));
+      const label = kind === 'like' ? 'Like' : kind === 'repost' ? 'Repost' : 'Bookmark';
+      control.title = pressed ? 'Undo ' + label.toLowerCase() : label;
     }
-    control.setAttribute('aria-label', control.title + ', ' + count);
+    control.dataset.count = count;
+    const label = control.title + (kind !== 'bookmark' ? ', ' + count : '');
+    if (control.getAttribute('aria-label') !== label) control.setAttribute('aria-label', label);
+    if (count === oldCount || kind === 'bookmark') return;
+    let number = control.querySelector('span');
+    if (!count && kind !== 'view') {
+      number?.remove();
+      return;
+    }
+    if (!number) {
+      number = document.createElement('span');
+      control.append(number);
+    }
+    number.textContent = count;
+    if (count > oldCount && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      number.getAnimations().forEach(animation => animation.cancel());
+      number.animate([{ transform: 'translateY(3px)', opacity: 0.55 }, { transform: 'translateY(0)', opacity: 1 }],
+        { duration: 200, easing: 'ease-out' });
+    }
   });
   const trends = rail.querySelector('.rail-trends');
-  if (trends && !trends.contains(document.activeElement)) {
+  if (Date.now() - lastTrendSync >= 1800 && trends && !trends.contains(document.activeElement)) {
     const updated = railTrends(trending(state, Date.now(), activity));
     if (trends.innerHTML !== updated) trends.innerHTML = updated;
+    lastTrendSync = Date.now();
   }
   const unread = alerts(state).some(alert => alert.time > (state.alertsSeen ?? 0));
   for (const item of document.querySelectorAll('.nav-item[href="#notifications"] .nav-icon')) {
     if (unread && !item.querySelector('.unread')) item.insertAdjacentHTML('beforeend', '<i class="unread"></i>');
     else if (!unread) item.querySelector('.unread')?.remove();
   }
+  if (dialog.open && dialog.dataset.viewsPost) syncViewers(dialog.dataset.viewsPost);
 }
 
 function toast(text) {
@@ -624,6 +761,8 @@ function toast(text) {
 }
 
 function openDialog(title, content, className = '') {
+  delete dialog.dataset.viewsPost;
+  focusPost(null);
   dialog.className = className;
   dialog.innerHTML = '<div class="dialog-head"><h2 id="dialog-title">' + title + '</h2>' + button('close', 'Close dialog', 'close') +
     '</div>' + content;
@@ -631,10 +770,30 @@ function openDialog(title, content, className = '') {
 }
 
 function openViews(post) {
-  const views = activity.get(post.id).view.slice().sort((a, b) => b.time - a.time);
-  openDialog('Post views', '<p class="dialog-intro">Each account counts once.</p>' +
-    (views.length ? '<div class="dialog-people">' + views.map(event => personRow(getAccount(event.actor), false)).join('') + '</div>' :
-      '<p class="dialog-intro">No views yet.</p>'));
+  openDialog('Post views', '<p class="dialog-intro">Each account counts once. <span class="view-tally"></span></p>' +
+    '<p class="dialog-intro views-empty">No views yet.</p><div class="dialog-people view-accounts"></div>');
+  dialog.dataset.viewsPost = post.id;
+  syncViewers(post.id);
+}
+
+function syncViewers(id) {
+  const views = activity.get(id)?.view;
+  if (!views) return;
+  const counts = dialog.querySelector('.view-tally');
+  if (counts.dataset.count === String(views.length)) return;
+  counts.dataset.count = views.length;
+  counts.textContent = numberOf(views.length, 'account');
+  dialog.querySelector('.views-empty').hidden = views.length > 0;
+  const list = dialog.querySelector('.view-accounts');
+  const known = new Set([...list.children].map(row => row.dataset.actor));
+  for (const view of views) {
+    if (known.has(view.actor)) continue;
+    const row = document.createElement('div');
+    row.dataset.actor = view.actor;
+    row.innerHTML = personRow(getAccount(view.actor));
+    // Keep existing rows in place while someone is scrolling through the list.
+    list.append(row);
+  }
 }
 
 function openEngagement(post) {
@@ -721,13 +880,13 @@ function refreshActivity(newPosts = []) {
   const ids = new Set(newPosts.filter(post => !post.parent).map(post => post.id));
   if (route[0] === 'home') {
     const latest = feed(state, route[1] === 'following').filter(({ post }) => ids.has(post.id)).map(({ post }) => post.id);
-    pending.push(...latest);
-    document.querySelector('#pending-posts').innerHTML = pendingButton();
+    for (const id of latest) pending.add(id);
+    if (latest.length) updatePending();
   } else if (route[0] === 'notifications' && !dialog.open && !main.contains(document.activeElement.closest('a'))) {
     state.alertsSeen = now;
     main.innerHTML = renderNotifications();
   }
-  save();
+  scheduleSave();
   syncBadges();
   const thread = document.querySelector('#thread-replies');
   const replies = route[0] === 'post' && activity.get(route[1])?.reply;
@@ -736,11 +895,6 @@ function refreshActivity(newPosts = []) {
     thread.innerHTML = renderReplies(replies.slice().sort((a, b) => a.time - b.time));
     observePosts();
   }
-}
-
-function startRound(count = 6) {
-  communityWave(state, count);
-  refreshActivity();
 }
 
 function replyStatus(id) {
@@ -786,19 +940,28 @@ async function enableModel() {
 }
 
 async function generateTurn(requestOnly = false) {
-  if (modelBusy || modelState.status !== 'ready' || document.hidden || (requestOnly && !requestedReplies.length)) return;
+  if (modelBusy || modelState.status !== 'ready' || !tabActive() || (requestOnly && !requestedReplies.length)) return;
   const request = requestedReplies[0];
   const target = request ? getPost(state, request.id) : null;
-  const plan = planTurn(state, snapshot.stories, { target, preferThreadPeer: !request?.attempts });
+  if (target && sessions.has(getPost(state, target.parent)?.author)) return;
+  const plan = planTurn(state, snapshot.stories, {
+    target, preferThreadPeer: !request?.attempts, busy: new Set(sessions.keys()), featured: visiblePostId(),
+  });
   if (!plan) {
     if (request) requestedReplies.shift();
     return;
   }
+  const session = reservePost(sessions, plan.bot.id, plan.focus?.id ?? null);
+  if (!session) return;
   modelBusy = true;
   let result;
   let retry = false;
   try {
     const output = await runDeviceModel(plan.prompt);
+    if (sessions.get(session.actor) !== session) {
+      retry = true;
+      return;
+    }
     result = applyTurn(state, plan, output);
     retry = request && !result && request.attempts < 1;
     if (retry) request.attempts++;
@@ -807,10 +970,11 @@ async function generateTurn(requestOnly = false) {
     if (request) toast('The model could not finish this reply.');
   } finally {
     modelBusy = false;
+    releasePost(sessions, session);
     if (request && !retry) requestedReplies = requestedReplies.filter(item => item !== request);
     const status = document.querySelector('#reply-status');
     if (status && route[1] === target?.id) status.textContent = replyStatus(target.id);
-    if (requestedReplies.length) void generateTurn(true);
+    if (!retry && requestedReplies.length) void generateTurn(true);
   }
 }
 
@@ -824,7 +988,7 @@ async function loadNews({ initial = false } = {}) {
     snapshot = ingestWorld(state, payload);
     try { localStorage.setItem(worldKey, JSON.stringify(payload)); } catch { /* Current news still renders. */ }
     if (!dialog.open && !['TEXTAREA', 'INPUT'].includes(document.activeElement.tagName) &&
-        (initial || ['news', 'explore'].includes(route[0]))) {
+        ((initial && route[0] === 'home' && window.scrollY <= 3) || ['news', 'explore'].includes(route[0]))) {
       save();
       render({ restoreFocus: true });
     } else {
@@ -883,13 +1047,13 @@ const handlers = {
   },
   running: () => {
     state.running = !state.running;
+    if (!state.running) {
+      for (const session of sessions.values()) {
+        if (session.seenAt !== undefined) releasePost(sessions, session);
+      }
+    }
     save();
     render({ restoreFocus: true });
-  },
-  step: () => {
-    startRound(24);
-    void generateTurn();
-    toast('Simulation advanced one round');
   },
   'model-enable': () => { void enableModel(); },
   'request-reply': id => {
@@ -900,7 +1064,7 @@ const handlers = {
       toast('Enable AI replies to join conversations.');
     }
   },
-  'show-pending': () => { pending = []; render(); },
+  'feed-refresh': () => { void refreshFeed({ scroll: true }); },
   attach: (_, control) => control.form.elements.image.click(),
   emoji: (_, control) => showPicker(control.form, 'emoji'),
   tags: (_, control) => showPicker(control.form, 'tags'),
@@ -925,20 +1089,38 @@ const handlers = {
 };
 
 function togglePost(kind, id) {
-  const now = Date.now();
-  recordAction(state, 'view', visitor.id, id, now);
-  const active = toggleAction(state, kind, visitor.id, id, now);
+  const active = toggleAction(state, kind, visitor.id, id, Date.now());
   save();
-  render({ restoreFocus: true });
+  if (kind === 'bookmark' && route[0] === 'bookmarks' && !active) render({ restoreFocus: true });
+  else syncBadges();
   if (kind === 'bookmark') toast(active ? 'Added to Bookmarks' : 'Removed from Bookmarks');
   if (kind === 'repost') toast(active ? 'Reposted' : 'Repost removed');
 }
 
+function readClickedPost(element) {
+  const post = element.closest('[data-post-id]');
+  if (!post) return;
+  markMovement();
+  focusPost(null);
+  if (recordAction(state, 'view', visitor.id, post.dataset.postId, Date.now())) {
+    save();
+    syncBadges();
+  }
+}
+
 document.addEventListener('click', event => {
+  const home = event.target.closest('.nav-item[href="#home"], .brand[href="#home"], .mobile-brand[href="#home"]');
+  if (home && route[0] === 'home') {
+    event.preventDefault();
+    void refreshFeed({ scroll: true });
+    return;
+  }
+  if (event.target.closest('button, a')) readClickedPost(event.target);
   const control = event.target.closest('[data-action]');
   if (control) {
     event.preventDefault();
     handlers[control.dataset.action]?.(control.dataset.id, control);
+    queueAttention();
     return;
   }
   if (event.target.closest('.skip-link')) {
@@ -948,6 +1130,7 @@ document.addEventListener('click', event => {
     return;
   }
   if (dialog.open && (event.target === dialog || event.target.closest('a[href^="#"]'))) dialog.close();
+  queueAttention();
   if (postMenu && !event.target.closest('.post-options')) {
     postMenu = null;
     main.querySelector('.post-menu')?.remove();
@@ -955,6 +1138,9 @@ document.addEventListener('click', event => {
 });
 
 document.addEventListener('keydown', event => {
+  if (event.key === 'Home' && window.scrollY <= 3 && !event.target.closest?.('input, textarea, [contenteditable]')) {
+    void refreshFeed();
+  }
   if (event.key === 'Escape' && postMenu) {
     postMenu = null;
     render({ restoreFocus: true });
@@ -995,7 +1181,7 @@ document.addEventListener('submit', event => {
       composeDraft = '';
       composeMedia = null;
     }
-    pending = [];
+    pending.clear();
     visit('home');
     window.scrollTo(0, 0);
   } else {
@@ -1009,22 +1195,100 @@ dialog.addEventListener('close', () => observePosts());
 window.addEventListener('hashchange', event => {
   previousRoute = new URL(event.oldURL).hash || '#home';
   route = readRoute();
+  wasDownFeed = false;
+  pullStart = null;
+  pullDistance = 0;
   search = route[0] === 'explore' ? route[1] ?? '' : '';
   if (route[0] === 'notifications') {
     state.alertsSeen = Date.now();
     save();
   }
-  pending = [];
+  pending.clear();
   postMenu = null;
   if (dialog.open) dialog.close();
   render();
   window.scrollTo(0, 0);
   main.focus({ preventScroll: true });
 });
+function markMovement() {
+  lastMovement = Date.now();
+  nextVisit = Math.min(nextVisit, lastMovement + 450);
+}
+
+window.addEventListener('scroll', () => {
+  markMovement();
+  queueAttention();
+  if (route[0] !== 'home') return;
+  if (window.scrollY > 80) wasDownFeed = true;
+  else if (window.scrollY <= 3 && wasDownFeed) {
+    wasDownFeed = false;
+    void refreshFeed();
+  }
+}, { passive: true });
+window.addEventListener('resize', queueAttention);
+main.addEventListener('wheel', event => {
+  if (route[0] !== 'home' || event.deltaY >= 0 || window.scrollY > 3) return;
+  const now = Date.now();
+  if (now - topWheelAt > 250) void refreshFeed();
+  topWheelAt = now;
+}, { passive: true });
+
+main.addEventListener('touchstart', event => {
+  pullStart = route[0] === 'home' && !dialog.open && window.scrollY <= 3 && event.touches.length === 1 &&
+    !event.target.closest('input, textarea, [contenteditable]') ? event.touches[0].clientY : null;
+  pullDistance = 0;
+}, { passive: true });
+main.addEventListener('touchmove', event => {
+  if (pullStart === null || refreshInFlight || event.touches.length !== 1) return;
+  pullDistance = event.touches[0].clientY - pullStart;
+  if (pullDistance < -10 || window.scrollY > 3) {
+    pullStart = null;
+    return;
+  }
+  if (pullDistance > 16) paintRefresh(pullDistance >= 72 ? 'Release to refresh' : 'Pull down to refresh');
+}, { passive: true });
+function finishPull(cancelled = false) {
+  if (pullStart === null) return;
+  pullStart = null;
+  if (refreshInFlight) return;
+  paintRefresh('');
+  if (!cancelled && pullDistance >= 72) void refreshFeed();
+}
+main.addEventListener('touchend', () => finishPull(), { passive: true });
+main.addEventListener('touchcancel', () => finishPull(true), { passive: true });
+
+function pauseAttention() {
+  if (saveTimer !== undefined) save({ flush: true });
+  sessions.clear();
+  focusPost(null);
+}
+
+window.addEventListener('blur', pauseAttention);
+window.addEventListener('focus', queueAttention);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
-    observePosts();
-    if (requestedReplies.length) void generateTurn(true);
+  if (document.hidden) pauseAttention();
+  else queueAttention();
+});
+window.addEventListener('storage', event => {
+  if (event.key !== storageKey || !event.newValue) return;
+  let incoming;
+  try {
+    if (localStorage.getItem(storageKey) !== event.newValue) return;
+    incoming = JSON.parse(event.newValue);
+  } catch {
+    return;
+  }
+  if (incoming?.version !== 1 || !Array.isArray(incoming.posts) || !Array.isArray(incoming.actions)) return;
+  const newTimeline = incoming.namespace !== state.namespace;
+  state = incoming;
+  if (newTimeline && !dialog.open && !document.activeElement.matches('input, textarea, [contenteditable]')) render();
+  else syncBadges();
+  if (route[0] === 'home') {
+    const shown = new Set([...main.querySelectorAll('#home-posts [data-post-id]')].map(item => item.dataset.postId));
+    for (const { post } of feed(state, route[1] === 'following')) {
+      if (!shown.has(post.id)) pending.add(post.id);
+    }
+    updatePending();
   }
 });
 
@@ -1032,9 +1296,20 @@ if (route[0] === 'notifications') state.alertsSeen = Date.now();
 render();
 save();
 void loadNews({ initial: true });
-setInterval(() => { if (!document.hidden) void loadNews(); }, 10 * 60 * 1000);
+setInterval(() => { if (tabActive()) void loadNews(); }, 10 * 60 * 1000);
 setInterval(() => {
-  if (!state.running || document.hidden) return;
-  startRound();
-  if (++automaticTurn % 4 === 0 || requestedReplies.length) void generateTurn();
-}, 8000);
+  if (!tabActive()) return;
+  const now = Date.now();
+  if (state.running) {
+    if (advanceCommunity(state, sessions, { time: now })) refreshActivity();
+    if (now >= nextVisit) {
+      openCommunityVisit(state, sessions, { time: now, featured: visiblePostId() });
+      nextVisit = now + (now - lastMovement < 2100 ? 500 : 1150) + Math.random() * 700;
+    }
+    if (now >= nextModelTurn) {
+      nextModelTurn = now + 32000;
+      void generateTurn();
+    }
+  }
+  if (requestedReplies.length) void generateTurn(true);
+}, 220);

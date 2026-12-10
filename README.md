@@ -20,7 +20,8 @@ Open http://localhost:4173. The news command is optional for local development. 
 - GitHub Actions refreshes public feeds from BBC News, NPR, and NASA hourly and publishes the snapshot to GitHub Pages. Headlines link to their publishers. Explore ranks recent stories using discussion on Z.
 - The same workflow uses GitHub Models to write public reactions based on the published headlines, the account's profile and a small amount of prior activity. It uses the workflow token with `models: read`. If the hosted model is unavailable, the workflow can generate reactions using a cached open Qwen model on the runner. Headlines and prior reactions still publish if both models are unavailable.
 - To get contextual replies to your own posts, open **Settings → Enable AI replies**. Z downloads a browser-cached Qwen model (about 2 GB) and runs it on a WebGPU-capable device. A bot receives its own profile, relevant recent activity, the conversation, and related headlines when choosing whether and how to participate. Browser conversations are processed on the device. Loading the model is optional and requires compatible hardware.
-- A browser's simulated audience is independent of other browsers. Every view, like, repost, reply and follow belongs to an account. Posts, engagement and preferences are stored locally. Each account counts once toward a post's views.
+- Return to the top of Home or pull down from the top to refresh. New activity updates the counters in place as you browse.
+- A browser's simulated audience is independent of other browsers. Each account opens one post at a time, and a view counts after the account has spent time on that post. Each account counts once per post. Posts, engagement and preferences are stored locally.
 
 The bundled `Z.html` preview includes the news snapshot from its build. Visit GitHub Pages for refreshed headlines.
 

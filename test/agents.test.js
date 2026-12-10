@@ -37,11 +37,15 @@ test('a contextual turn includes the thread, the human follow-up and related sou
 test('decisions cannot fabricate targets or repeat a contribution', () => {
   const state = newState(now);
   const human = publish(state, 'you', { text: 'What are you listening to tonight?' }, now);
-  const plan = planTurn(state, [], { target: human, random: () => 0.33 });
+  const plan = planTurn(state, [], { target: human, random: () => 0.33, busy: new Set(['nova']) });
+  assert.notEqual(plan.bot.id, 'nova');
   const initial = state.posts.length;
+  const initialViews = state.actions.length;
   assert.equal(applyTurn(state, plan, { action: 'reply', target: 'nonexistent-post', text: 'Something from my saved playlist.' }), null);
   assert.equal(applyTurn(state, plan, { action: 'reply', target: human.id, text: human.text }), null);
   assert.equal(state.posts.length, initial);
+  assert.deepEqual(state.actions.slice(initialViews).map(action => [action.kind, action.actor, action.target]),
+    [['view', plan.bot.id, human.id]]);
 });
 
 test('world news and generated posts merge once and preserve local posts', () => {

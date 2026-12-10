@@ -1,4 +1,4 @@
-import { bots, visitor, topics, starterPosts, drafts, replies, generalReplies } from './community.js';
+import { bots, visitor, topics, starterPosts, replies, generalReplies } from './community.js';
 
 const starterBots = bots.slice(0, 15);
 const accounted = new Map([visitor, ...bots].map(account => [account.id, account]));
@@ -85,48 +85,43 @@ function unusedDraft(state, bot, random) {
   return pick((drafts[bot.id] ?? []).filter(([, text]) => !sent.has(text)), random);
 }
 
-export function botTurn(state, { time = Date.now(), random = Math.random, seed = false, readsOnly = false, actor = null } = {}) {
-  const turn = state.turn++;
-  const bot = actor ?? (seed ? starterBots[turn % starterBots.length] : bots[turn % bots.length]);
-  if (random() > bot.active) return;
-  if (!seed && !readsOnly && random() < 0.28) {
-    const draft = unusedDraft(state, bot, random);
-    if (draft) {
-      const [topic, text] = draft;
-      publish(state, bot.id, { topic, text }, time);
-      return;
-    }
+function postToRead(state, bot, time, random, featured) {
+  const followed = new Set();
+  const viewed = new Set();
+  for (const action of state.actions) {
+    if (action.actor !== bot.id) continue;
+    if (action.kind === 'follow') followed.add(action.target);
+    if (action.kind === 'view') viewed.add(action.target);
   }
-
-  const followed = followTargets(state, bot.id);
-  const viewed = new Set(state.actions.filter(action => action.kind === 'view' && action.actor === bot.id).map(action => action.target));
   const available = state.posts.filter(post => post.author !== bot.id && !viewed.has(post.id) && post.time <= time);
-  for (let scan = 0; scan < 2 && available.length; scan++) {
-    const post = pickWeighted(available, item => {
-      const affinity = bot.topics.includes(item.topic) ? 4 : 1;
-      const familiarity = followed.has(item.author) ? 1.35 : 1;
-      const age = Math.max(0, time - item.time) / 60000;
-      const freshness = 0.15 + 3 / (1 + age / 12);
-      return affinity * familiarity * freshness * (item.parent ? 0.55 : 1);
-    }, random);
-    available.splice(available.indexOf(post), 1);
-    recordAction(state, 'view', bot.id, post.id, time);
+  return pickWeighted(available, post => {
+    const affinity = bot.topics.includes(post.topic) ? 4 : 1;
+    const familiarity = followed.has(post.author) ? 1.35 : 1;
+    const age = Math.max(0, time - post.time) / 60000;
+    const freshness = 0.15 + 3 / (1 + age / 12);
+    return affinity * familiarity * freshness * (post.parent ? 0.55 : 1) * (post.id === featured ? 8 : 1);
+  }, random);
+}
 
-    const affinity = bot.topics.includes(post.topic);
-    if (random() < bot.social * (seed ? (affinity ? 0.8 : 0.28) : (affinity ? 0.30 : 0.04))) {
-      recordAction(state, 'like', bot.id, post.id, time);
-      if (random() < 0.22 && !post.parent) recordAction(state, 'repost', bot.id, post.id, time);
-      if (random() < 0.16 && !followed.has(post.author)) {
-        recordAction(state, 'follow', bot.id, post.author, time);
-        followed.add(post.author);
-      }
-      if (seed && random() < (affinity ? 0.27 : 0.12) && !post.parent) {
-        const prior = new Set(state.posts.filter(item => item.parent === post.id || item.author === bot.id).map(item => item.text));
-        const words = (replies[post.topic] ?? generalReplies).filter(line => !prior.has(line));
-        const text = pick(words, random);
-        if (text) publish(state, bot.id, { text, parent: post.id }, time);
-      }
-    }
+function reactToPost(state, bot, post, time, random, seeded = false) {
+  const affinity = bot.topics.includes(post.topic);
+  if (random() >= bot.social * (seeded ? (affinity ? 0.8 : 0.28) : (affinity ? 0.33 : 0.065))) return false;
+  const kind = !post.parent && random() < 0.22 ? 'repost' : 'like';
+  const reaction = recordAction(state, kind, bot.id, post.id, time);
+  if (random() < 0.16) recordAction(state, 'follow', bot.id, post.author, time);
+  if (seeded && random() < (affinity ? 0.27 : 0.12) && !post.parent) {
+    const prior = new Set(state.posts.filter(item => item.parent === post.id || item.author === bot.id).map(item => item.text));
+    const text = pick((replies[post.topic] ?? generalReplies).filter(line => !prior.has(line)), random);
+    if (text) publish(state, bot.id, { text, parent: post.id }, time);
+  }
+  return reaction;
+}
+
+function seedVisit(state, bot, time, random, seeded = false) {
+  if (random() > bot.active) return;
+  const post = postToRead(state, bot, time, random);
+  if (post && recordAction(state, 'view', bot.id, post.id, time)) {
+    reactToPost(state, bot, post, time + 350, random, seeded);
   }
 }
 
@@ -139,12 +134,13 @@ export function newState(now = Date.now()) {
     seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
     return seed / 4294967296;
   };
-  for (let tick = 78; tick > 0; tick--) {
-    botTurn(state, { time: now - tick * 2800, random, seed: true });
+  for (let tick = 140; tick > 0; tick--) {
+    const bot = starterBots[tick % starterBots.length];
+    seedVisit(state, bot, now - tick * 1600, random, true);
   }
-  for (let tick = 135; tick > 0; tick--) {
+  for (let tick = 220; tick > 0; tick--) {
     const account = bots[starterBots.length + Math.floor(random() * (bots.length - starterBots.length))];
-    botTurn(state, { time: now - tick * 800, random, actor: account, readsOnly: true });
+    seedVisit(state, account, now - tick * 800, random);
   }
   state.namespace = crypto.randomUUID();
   state.startedAt = now;
@@ -172,13 +168,54 @@ export function feed(state, followingOnly = false) {
   return [...items.values()].sort((left, right) => right.time - left.time);
 }
 
-export function communityWave(state, count = 6, { time = Date.now(), random = Math.random } = {}) {
-  const pool = bots.slice();
-  for (let index = 0; index < count && pool.length; index++) {
-    const slot = Math.floor(random() * pool.length);
-    const [actor] = pool.splice(slot, 1);
-    botTurn(state, { time, random, actor, readsOnly: true });
+export function reservePost(sessions, actor, post) {
+  if (sessions.has(actor)) return null;
+  const session = { actor, post };
+  sessions.set(actor, session);
+  return session;
+}
+
+export function releasePost(sessions, session) {
+  if (sessions.get(session.actor) === session) sessions.delete(session.actor);
+}
+
+export function openCommunityVisit(state, sessions, { time = Date.now(), random = Math.random, featured = null } = {}) {
+  // A short sample spreads visits among the roster without scanning the whole community every tick.
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const bot = pick(bots, random);
+    if (sessions.has(bot.id) || random() > bot.active) continue;
+    const post = postToRead(state, bot, time, random, featured);
+    if (!post) continue;
+    const visit = reservePost(sessions, bot.id, post.id);
+    visit.seenAt = time + 650 + Math.floor(random() * 950);
+    visit.reactAt = visit.seenAt + 450 + Math.floor(random() * 1750);
+    visit.leaveAt = visit.reactAt + 400 + Math.floor(random() * 900);
+    return visit;
   }
+  return null;
+}
+
+export function advanceCommunity(state, sessions, { time = Date.now(), random = Math.random } = {}) {
+  let changed = false;
+  for (const visit of sessions.values()) {
+    if (visit.seenAt === undefined) continue;
+    if (!visit.seen && time >= visit.seenAt) {
+      visit.seen = recordAction(state, 'view', visit.actor, visit.post, time);
+      if (!visit.seen) {
+        releasePost(sessions, visit);
+        continue;
+      }
+      visit.reactAt = Math.max(visit.reactAt, time + 350);
+      changed = true;
+    }
+    if (visit.seen && !visit.reacted && time >= visit.reactAt) {
+      visit.reacted = true;
+      const reacted = reactToPost(state, getAccount(visit.actor), getPost(state, visit.post), time, random);
+      changed = reacted || changed;
+    }
+    if (visit.reacted && time >= visit.leaveAt) releasePost(sessions, visit);
+  }
+  return changed;
 }
 
 function score(post, activity, now) {
