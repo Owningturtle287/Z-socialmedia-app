@@ -1,0 +1,805 @@
+import { bots, topics, visitor } from './community.js';
+import {
+  alerts, botTurn, feed, getAccount, getPost, getTopic, hasAction, indexActivity, limit,
+  newState, publish, recordAction, toggleAction, trending,
+} from './simulation.js';
+import { icon } from './icons.js';
+
+const storageKey = 'z-social-state-v1';
+const main = document.querySelector('#main');
+const sidebar = document.querySelector('#sidebar');
+const mobileNav = document.querySelector('#mobile-nav');
+const rail = document.querySelector('#right-rail');
+const dialog = document.querySelector('#dialog');
+const toastElement = document.querySelector('#toast');
+const emoji = ['✨', '🫠', '🫶', '😭', '👀', '💀', '💚', '🎧', '📸', '🌙', '🪩', '🫡'];
+const nav = [
+  ['home', 'Home', 'home'],
+  ['explore', 'Explore', 'compass'],
+  ['notifications', 'Notifications', 'bell'],
+  ['bookmarks', 'Bookmarks', 'bookmark'],
+  ['profile/you', 'Profile', 'user'],
+  ['settings', 'Settings', 'gear'],
+];
+
+let state = loadState();
+let activity = indexActivity(state);
+let route = readRoute();
+let search = route[0] === 'explore' ? route[1] ?? '' : '';
+let composeDraft = '';
+let composeMedia = null;
+let postMenu = null;
+let toastTimer;
+let pending = [];
+let storageWarning = false;
+let previousRoute = '#home';
+
+function loadState() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(storageKey));
+    if (saved?.version === 1 && Array.isArray(saved.posts) && Array.isArray(saved.actions)) return saved;
+  } catch {
+    // The simulation can still run with in-memory state.
+  }
+  return newState();
+}
+
+function save() {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(state));
+    storageWarning = false;
+    return true;
+  } catch {
+    if (!storageWarning) toast('Browser storage is full or unavailable. New activity may be lost on reload.');
+    storageWarning = true;
+    return false;
+  }
+}
+
+function esc(value = '') {
+  const replacements = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+  return String(value).replace(/[&<>"']/g, character => replacements[character]);
+}
+
+function readRoute() {
+  try {
+    const path = location.hash.slice(1).split('/').map(decodeURIComponent);
+    return path[0] ? path : ['home'];
+  } catch {
+    return ['home'];
+  }
+}
+
+function href(...parts) {
+  return '#' + parts.map(encodeURIComponent).join('/');
+}
+
+function visit(...parts) {
+  const url = href(...parts);
+  if (location.hash === url) render();
+  else location.hash = url;
+}
+
+function atlas(index) {
+  return '--tile-x:' + (index % 4) / 3 * 100 + '%;--tile-y:' + Math.floor(index / 4) / 3 * 100 + '%';
+}
+
+function avatar(account, size = '', linked = false) {
+  const art = '<span class="avatar ' + size + '" style="' + atlas(account.avatar) + '" aria-hidden="true"></span>';
+  return linked ? '<a class="avatar-link" href="' + href('profile', account.id) + '" aria-label="' + esc(account.name) + ' profile">' + art + '</a>' : art;
+}
+
+function botLabel(account) {
+  return account.bot ? '<span class="bot-label" title="Simulated account">BOT</span>' : '';
+}
+
+function relative(time) {
+  const minutes = Math.max(0, Math.floor((Date.now() - time) / 60000));
+  if (minutes === 0) return 'now';
+  if (minutes < 60) return minutes + 'm';
+  if (minutes < 1440) return Math.floor(minutes / 60) + 'h';
+  return Math.floor(minutes / 1440) + 'd';
+}
+
+function numberOf(count, noun) {
+  return count + ' ' + (count === 1 ? noun : noun + 's');
+}
+
+function button(glyph, label, action, id = '', classes = '') {
+  return '<button type="button" class="icon-button ' + classes + '" data-action="' + action + '" data-id="' +
+    esc(id) + '" aria-label="' + esc(label) + '" title="' + esc(label) + '">' + icon(glyph) + '</button>';
+}
+
+function rawText(text) {
+  return esc(text).replace(/#[a-z0-9_]+/gi, tag => {
+    const topic = topics.find(item => '#' + item.tag.toLowerCase() === tag.toLowerCase());
+    return topic ? '<a class="hashtag" href="' + href('topic', topic.id) + '">' + tag + '</a>' : tag;
+  });
+}
+
+function mediaSrc(media) {
+  if (media === 'after-hours') return './assets/after-hours.webp';
+  if (/^data:image\/webp;base64,[a-z0-9+/=]+$/i.test(media)) return media;
+  return null;
+}
+
+function empty(glyph, title, message, link = '') {
+  return '<div class="empty"><span class="empty-icon">' + icon(glyph, 24) + '</span><h2>' + title + '</h2><p>' + message + '</p>' + link + '</div>';
+}
+
+function links(items, selected) {
+  return '<nav class="tabs" aria-label="Filter">' + items.map(([label, url, value]) =>
+    '<a class="' + (selected === value ? 'selected' : '') + '" ' + (selected === value ? 'aria-current="page"' : '') +
+    ' href="' + url + '">' + label + '</a>').join('') + '</nav>';
+}
+
+function liveBadge() {
+  return '<a class="live-badge ' + (!state.running ? 'paused' : '') + '" href="#settings"><i></i>' +
+    (state.running ? 'SIM LIVE' : 'SIM PAUSED') + '</a>';
+}
+
+function header(title, { back = false, aside = '' } = {}) {
+  return '<header class="page-head"><div class="head-title">' +
+    (back ? button('back', 'Go back', 'back') : '<a class="mobile-brand" href="#home" aria-label="Z home"><img src="./assets/z.svg" alt=""></a>') +
+    '<h1>' + esc(title) + '</h1></div>' + aside + '</header>';
+}
+
+function searchForm(variant) {
+  return '<form class="search-form ' + variant + '" role="search">' + icon('search', 20) +
+    '<input aria-label="Search Z" name="query" type="search" placeholder="Search Z" value="' +
+    esc(variant === 'explore-search' ? search : '') + '" autocomplete="off"></form>';
+}
+
+function navLink(item, compact = false) {
+  const [path, label, glyph] = item;
+  const active = route.join('/') === path || (path !== 'profile/you' && route[0] === path);
+  const unread = path === 'notifications' && alerts(state).some(alert => alert.time > (state.alertsSeen ?? 0));
+  return '<a class="nav-item ' + (active ? 'active' : '') + '" href="#' + path + '"' +
+    (active ? ' aria-current="page"' : '') + ' title="' + label + '"' + (compact ? ' aria-label="' + label + '"' : '') +
+    '><span class="nav-icon">' + icon(glyph, 22) + (unread ? '<i class="unread"></i>' : '') + '</span>' +
+    (compact ? '' : '<span class="nav-label">' + label + '</span>') + '</a>';
+}
+
+function renderNavigation() {
+  sidebar.innerHTML = '<div class="sidebar-inner"><a class="brand" href="#home" aria-label="Z home"><img src="./assets/z.svg" alt="">' +
+    '<span>Z<span class="brand-caption">SOCIAL</span></span></a><nav class="nav-list" aria-label="Main">' + nav.map(item => navLink(item)).join('') +
+    '</nav><button type="button" class="primary new-post" data-action="compose">' + icon('plus', 20) + '<span>New post</span></button>' +
+    '<a class="my-account" href="#profile/you">' + avatar(visitor, 'avatar-small') + '<span class="my-account-label"><strong>You</strong>' +
+    '<small>@you</small></span>' + icon('more', 17) + '</a></div>';
+  mobileNav.innerHTML = nav.filter(([path]) => path !== 'settings').map(item => navLink(item, true)).join('');
+}
+
+function followButton(account) {
+  const following = hasAction(state, 'follow', visitor.id, account.id);
+  return '<button type="button" class="follow-button ' + (following ? 'following' : '') + '" data-action="follow" data-id="' + account.id +
+    '" aria-label="' + (following ? 'Unfollow ' : 'Follow ') + esc(account.name) + '" aria-pressed="' + following + '">' +
+    (following ? 'Following' : 'Follow') + '</button>';
+}
+
+function personRow(account, withBio = false) {
+  return '<div class="person-row">' + avatar(account, 'avatar-small', true) + '<a class="person-name" href="' + href('profile', account.id) +
+    '"><strong>' + esc(account.name) + '</strong>' + (withBio ? botLabel(account) : '') + '<small>@' + esc(account.handle) +
+    '</small>' + (withBio ? '<p>' + esc(account.bio) + '</p>' : '') + '</a>' + (account.bot ? followButton(account) : '') + '</div>';
+}
+
+function trendRow(topic, index) {
+  return '<a class="trend-row" href="' + href('topic', topic.id) + '"><span class="trend-index">' +
+    String(index + 1).padStart(2, '0') + '</span><span class="trend-info"><small>' + esc(topic.category) + '</small>' +
+    '<strong>#' + esc(topic.tag) + '</strong><span>' + numberOf(topic.count, 'post') + ' today</span></span>' + icon('diagonal', 15) + '</a>';
+}
+
+function railContents() {
+  const stats = trending(state, Date.now(), activity);
+  const recommended = ['kai', 'rue', 'milo', 'ika', 'jules', 'io'].map(getAccount)
+    .filter(account => !hasAction(state, 'follow', visitor.id, account.id)).slice(0, 3);
+  return (route[0] === 'explore' ? '' : searchForm('rail-search')) +
+    '<section class="live-card"><div class="live-title"><span>' + icon('pulse', 15) + ' THE SIMULATION</span><span class="live-status ' +
+    (!state.running ? 'paused' : '') + '"><i></i>' + (state.running ? 'LIVE' : 'PAUSED') +
+    '</span></div><h2>Life on the timeline<span>.</span></h2><p>' + bots.length +
+    ' bots are ' + (state.running ? 'posting, scrolling and finding their people.' : 'on pause. Pick up where they left off any time.') +
+    '</p><a href="#settings">Simulation controls ' + icon('arrow', 15) + '</a></section>' +
+    '<section class="panel"><div class="panel-head"><h2>Trending on Z</h2><span>' + icon('trend', 18) + '</span></div>' +
+    '<div class="rail-trends">' + railTrends(stats) + '</div>' +
+    '<a class="panel-link" href="#explore">Explore what’s trending ' + icon('arrow', 15) + '</a></section>' +
+    (recommended.length ? '<section class="panel suggestions"><div class="panel-head"><h2>People to follow</h2></div>' +
+      recommended.map(account => personRow(account)).join('') + '<a class="panel-link" href="#people">Find more people ' + icon('arrow', 15) + '</a></section>' : '') +
+    '<footer class="rail-footer"><a href="#settings">About the simulation</a><span>Z SOCIAL</span></footer>';
+}
+
+function railTrends(stats) {
+  return stats.topics.length ? stats.topics.slice(0, 4).map(trendRow).join('') : '<p class="panel-empty">It’s quiet on Z right now.</p>';
+}
+
+function action(kind, glyph, label, post, stats) {
+  const tally = stats[kind]?.length ?? 0;
+  const isToggle = ['like', 'repost', 'bookmark'].includes(kind);
+  const active = isToggle && stats[kind].some(entry => entry.actor === visitor.id);
+  const title = kind === 'view' ? 'View accounts that saw this post' : (active ? 'Undo ' + label.toLowerCase() : label);
+  return '<button type="button" class="post-action ' + kind + (active ? ' pressed' : '') +
+    '" data-action="' + kind + '" data-id="' + post.id + '" title="' + title +
+    '" aria-label="' + title + (['reply', 'repost', 'view', 'like'].includes(kind) ? ', ' + tally : '') + '"' +
+    (isToggle ? ' aria-pressed="' + active + '"' : '') + '>' + icon(glyph, 18) +
+    (kind === 'view' || (tally && kind !== 'bookmark') ? '<span>' + tally + '</span>' : '') + '</button>';
+}
+
+function postCard(post, { reposter, detail = false } = {}) {
+  const account = getAccount(post.author);
+  const stats = activity.get(post.id);
+  const topic = getTopic(post.topic);
+  const media = mediaSrc(post.media);
+  const replyTo = post.parent && getPost(state, post.parent);
+  const alt = post.media === 'after-hours' ? 'Rain reflecting violet and pink lights on a downtown street after dark' : 'Image attached to the post';
+  return '<article class="post' + (detail ? ' post-detail' : '') + '" data-post-id="' + post.id + '">' +
+    (reposter ? '<div class="reposted-by">' + icon('repost', 15) + esc(getAccount(reposter).name) + ' reposted</div>' : '') +
+    '<div class="post-grid">' + avatar(account, '', true) + '<div class="post-content"><div class="post-head"><a class="display-name" href="' +
+    href('profile', account.id) + '">' + esc(account.name) + '</a>' + botLabel(account) + '<span class="handle">@' + esc(account.handle) +
+    '</span><span class="post-dot">·</span><a class="post-time" href="' + href('post', post.id) + '" aria-label="Open post from ' +
+    esc(account.name) + '" title="' + esc(new Date(post.time).toLocaleString()) + '">' + relative(post.time) + '</a>' +
+    '<div class="post-options">' + button('more', 'Post options', 'menu', post.id) + (postMenu === post.id ?
+      '<div class="post-menu"><a href="' + href('post', post.id) + '">Open thread</a><button type="button" data-action="share" data-id="' +
+        post.id + '">Copy post link</button><button type="button" data-action="engagement" data-id="' + post.id + '">Post activity</button></div>' : '') + '</div></div>' +
+    (replyTo && !detail ? '<div class="replying">Replying to <a href="' + href('post', replyTo.id) + '">@' + esc(getAccount(replyTo.author).handle) + '</a></div>' : '') +
+    (post.text ? '<div class="post-copy">' + rawText(post.text) + '</div>' : '') +
+    (topic && !post.parent && !post.text.toLowerCase().includes('#' + topic.tag.toLowerCase()) ?
+      '<a class="hashtag post-topic" href="' + href('topic', topic.id) + '">#' + esc(topic.tag) + '</a>' : '') +
+    (media ? '<button type="button" class="post-media ' + (post.media === 'after-hours' ? 'wide' : '') + '" data-action="media" data-id="' +
+      post.id + '" aria-label="Open image"><img src="' + esc(media) + '" alt="' + alt + '"' +
+      (post.media === 'after-hours' ? ' width="1320" height="550"' : '') + '></button>' : '') +
+    '<div class="post-actions">' + action('reply', 'reply', 'Reply', post, stats) + action('repost', 'repost', 'Repost', post, stats) +
+    action('like', 'like', 'Like', post, stats) + action('view', 'view', 'Views', post, stats) + '<div class="post-actions-end">' +
+    action('bookmark', 'bookmark', 'Bookmark', post, stats) + action('share', 'share', 'Share', post, stats) + '</div></div></div></div></article>';
+}
+
+function composer({ modal = false, parent = '' } = {}) {
+  const text = !modal && !parent ? composeDraft : '';
+  const media = !modal && !parent ? composeMedia : null;
+  const label = parent ? 'Reply' : 'Post';
+  return '<form class="composer" data-composer data-parent="' + parent + '">' + avatar(visitor, '', true) +
+    '<div class="composer-content"><textarea name="text" rows="2" maxlength="' + limit +
+    '" aria-label="' + (parent ? 'Write a reply' : 'Write a post') + '" placeholder="' + (parent ? 'Write a reply…' : 'What’s on your timeline?') +
+    '">' + esc(text) + '</textarea><div class="attachment" ' + (media ? '' : 'hidden') + '>' +
+    (media ? attachmentHtml(media) : '') + '</div><div class="composer-toolbar"><div class="composer-tools">' +
+    button('image', 'Add image', 'attach') + button('smile', 'Add emoji', 'emoji') + button('hash', 'Add topic', 'tags') +
+    '<input type="file" name="image" accept="image/png,image/jpeg,image/webp,image/gif" hidden></div><span class="character-count">' +
+    text.length + '/' + limit + '</span><button type="submit" class="primary submit-post" ' + (!text.trim() && !media ? 'disabled' : '') +
+    '>' + label + '</button></div><div class="composer-picker" hidden></div></div></form>';
+}
+
+function attachmentHtml(media) {
+  return '<img src="' + esc(media) + '" alt="Image attachment preview">' + button('close', 'Remove image', 'remove-image');
+}
+
+function renderHome() {
+  const tab = route[1] === 'following' ? 'following' : 'for-you';
+  const items = feed(state, tab === 'following').filter(({ post }) => !pending.includes(post.id));
+  return header('Home', { aside: liveBadge() }) + links([
+    ['For you', '#home', 'for-you'], ['Following', '#home/following', 'following'],
+  ], tab) + composer() + '<div id="pending-posts">' + pendingButton() + '</div>' +
+    (items.length ? items.map(({ post, reposter }) => postCard(post, { reposter })).join('') :
+      empty('user', 'Find your people', 'Follow a few accounts to see their posts here.', '<a class="secondary" href="#people">Browse profiles</a>'));
+}
+
+function pendingButton() {
+  if (!pending.length) return '';
+  const count = pending.length;
+  return '<button type="button" class="pending-button" data-action="show-pending">Show ' + numberOf(count, 'new post') + '</button>';
+}
+
+function newsCard(topic) {
+  return '<a class="news-card" href="' + href('news', topic.id) + '"><div class="news-art" style="' + atlas(topic.art) + '"></div>' +
+    '<div class="news-card-text"><span>' + esc(topic.category) + '</span><h3>' + esc(topic.headline) + '</h3></div></a>';
+}
+
+function renderExplore() {
+  const stats = trending(state, Date.now(), activity);
+  const section = route[2] || 'all';
+  const query = search.trim().toLowerCase().replace(/^[@#]/, '');
+  let content;
+  if (query) {
+    const matchingPeople = bots.filter(account => [account.name, account.handle, account.bio].join(' ').toLowerCase().includes(query));
+    const matchingPosts = [...state.posts].reverse().filter(post => !post.parent &&
+      [post.text, getTopic(post.topic)?.tag, getAccount(post.author).handle].join(' ').toLowerCase().includes(query));
+    const matchingTopics = topics.filter(topic => [topic.category, topic.tag, topic.headline].join(' ').toLowerCase().includes(query));
+    const resultSections = [
+      section !== 'posts' && section !== 'topics' && matchingPeople.length ?
+        '<section class="results-group"><h2>People</h2>' + matchingPeople.map(account => personRow(account, true)).join('') + '</section>' : '',
+      section !== 'posts' && section !== 'people' && matchingTopics.length ?
+        '<section class="results-group"><h2>Topics</h2>' + matchingTopics.map(topic => '<a class="topic-result" href="' +
+          href('topic', topic.id) + '">#' + esc(topic.tag) + icon('arrow', 16) + '</a>').join('') + '</section>' : '',
+      section !== 'people' && section !== 'topics' && matchingPosts.length ?
+        '<section class="results-posts"><h2>Posts</h2>' + matchingPosts.map(post => postCard(post)).join('') + '</section>' : '',
+    ].join('');
+    content = links([['All', href('explore', search), 'all'], ['Posts', href('explore', search, 'posts'), 'posts'],
+      ['People', href('explore', search, 'people'), 'people'], ['Topics', href('explore', search, 'topics'), 'topics']], section) +
+      (resultSections || empty('search', 'Nothing found', 'Try a different name, topic or word.'));
+  } else {
+    content = '<section class="explore-section"><div class="section-head"><h2>In-world news</h2><span>Fictional stories</span></div>' +
+      '<div class="news-grid">' + stats.topics.slice(0, 4).map(newsCard).join('') + '</div></section>' +
+      '<section class="explore-section"><div class="section-head"><h2>Trending topics</h2></div><div class="topic-grid">' +
+      stats.topics.map(trendRow).join('') + '</div></section><div class="section-head section-pad"><h2>Trending posts</h2></div>' +
+      stats.posts.slice(0, 15).map(post => postCard(post)).join('');
+  }
+  return header('Explore', { aside: '<a class="mobile-settings" href="#settings" aria-label="Settings">' + icon('gear') + '</a>' }) +
+    '<div class="explore-search-wrap">' + searchForm('explore-search') + '</div>' + content;
+}
+
+function renderTopic() {
+  const topic = getTopic(route[1]);
+  if (!topic) return missing();
+  const posts = [...state.posts].reverse().filter(post => !post.parent && post.topic === topic.id);
+  return header('#' + topic.tag, { back: true }) + '<div class="topic-feature"><span class="eyebrow">' + esc(topic.category) +
+    '</span><h2>' + esc(topic.headline) + '</h2><a class="inline-link" href="' + href('news', topic.id) + '">Read the story ' +
+    icon('arrow', 16) + '</a></div>' + posts.map(post => postCard(post)).join('');
+}
+
+function renderNews() {
+  const topic = getTopic(route[1]);
+  if (!topic) return missing();
+  return header('In-world news', { back: true }) + '<article class="story"><div class="story-art" style="' + atlas(topic.art) +
+    '"></div><div class="story-content"><span class="eyebrow">FICTIONAL · ' + esc(topic.category) + '</span><h2>' + esc(topic.headline) +
+    '</h2><p>' + esc(topic.brief) + '</p><a class="inline-link" href="' + href('topic', topic.id) + '">Read the conversation ' +
+    icon('arrow', 16) + '</a></div></article>';
+}
+
+function renderProfile() {
+  const account = getAccount(route[1]);
+  if (!account) return missing();
+  const section = route[2] || 'posts';
+  const following = state.actions.filter(event => event.kind === 'follow' && event.actor === account.id);
+  const followers = state.actions.filter(event => event.kind === 'follow' && event.target === account.id);
+  const ownPosts = state.posts.filter(post => post.author === account.id);
+  const list = section === 'likes' ? state.actions.filter(event => event.kind === 'like' && event.actor === account.id)
+    .sort((a, b) => b.time - a.time).map(event => getPost(state, event.target)) :
+    ownPosts.filter(post => section === 'replies' ? post.parent : !post.parent).sort((a, b) => b.time - a.time);
+  return header(account.name, { back: true, aside: account.id === visitor.id ?
+    '<a class="icon-button" href="#settings" aria-label="Settings" title="Settings">' + icon('gear') + '</a>' : '' }) +
+    '<section class="profile"><div class="profile-banner" style="' + atlas(account.avatar) + '"></div><div class="profile-body">' +
+    '<div class="profile-top">' + avatar(account, 'avatar-profile') + (account.bot ? followButton(account) : '') +
+    '</div><h2>' + esc(account.name) + botLabel(account) + '</h2><span class="handle">@' + esc(account.handle) + '</span><p>' +
+    esc(account.bio) + '</p><div class="network"><button type="button" data-action="following-list" data-id="' + account.id +
+    '"><strong>' + following.length + '</strong> Following</button><button type="button" data-action="follower-list" data-id="' +
+    account.id + '"><strong>' + followers.length + '</strong> ' + (followers.length === 1 ? 'Follower' : 'Followers') +
+    '</button></div></div></section>' + links([
+      ['Posts', href('profile', account.id), 'posts'],
+      ['Replies', href('profile', account.id, 'replies'), 'replies'],
+      ['Likes', href('profile', account.id, 'likes'), 'likes'],
+    ], section) + (list.length ? list.map(post => postCard(post)).join('') :
+      empty('spark', 'Quiet here for now', 'New activity will show up here.'));
+}
+
+function renderNotifications() {
+  const entries = alerts(state);
+  const verbs = { like: 'liked your post', repost: 'reposted your post', reply: 'replied to your post', follow: 'followed you' };
+  return header('Notifications') + (entries.length ? entries.map(entry => {
+    const account = getAccount(entry.actor);
+    return '<a class="notification" href="' + (entry.kind === 'follow' ? href('profile', entry.actor) : href('post', entry.target)) +
+      '"><span class="notification-icon ' + entry.kind + '">' + icon(entry.kind === 'follow' ? 'user' : entry.kind) + '</span>' +
+      avatar(account, 'avatar-small') + '<div><strong>' + esc(account.name) + '</strong> ' + verbs[entry.kind] +
+      '<small>' + relative(entry.time) + '</small>' + (entry.text ? '<p>' + esc(entry.text) + '</p>' : '') + '</div></a>';
+  }).join('') : empty('bell', 'All caught up', 'When someone follows you or engages with your posts, you’ll see it here.'));
+}
+
+function renderBookmarks() {
+  const saved = state.actions.filter(action => action.kind === 'bookmark' && action.actor === visitor.id).sort((a, b) => b.time - a.time);
+  return header('Bookmarks') + (saved.length ? saved.map(entry => postCard(getPost(state, entry.target))).join('') :
+    empty('bookmark', 'Save something for later', 'Bookmark a post to keep it here.', '<a class="secondary" href="#home">Go to Home</a>'));
+}
+
+function renderPeople() {
+  return header('People', { back: true }) + '<div class="people-list">' + bots.map(account => personRow(account, true)).join('') + '</div>';
+}
+
+function renderPost() {
+  const post = getPost(state, route[1]);
+  if (!post) return missing();
+  const parent = getPost(state, post.parent);
+  const replies = activity.get(post.id).reply.slice().sort((a, b) => a.time - b.time);
+  return header('Post', { back: true }) + (parent ? '<div class="thread-parent">' + postCard(parent) + '</div>' : '') +
+    postCard(post, { detail: true }) + composer({ parent: post.id }) +
+    '<div class="section-head section-pad"><h2>Replies</h2></div><div id="thread-replies" data-count="' + replies.length + '">' +
+    renderReplies(replies) + '</div>';
+}
+
+function renderReplies(replies) {
+  return replies.length ? replies.map(reply => postCard(reply)).join('') : '<p class="muted section-pad">No replies yet.</p>';
+}
+
+function renderSettings() {
+  return header('Settings', { back: true }) + '<div class="settings-content"><section><div class="section-head"><h2>Appearance</h2></div>' +
+    '<div class="themes">' + [['dark', 'Dark', 'moon'], ['light', 'Light', 'sun']].map(([value, label, glyph]) =>
+      '<button type="button" class="theme-option ' + value + ' ' + (state.theme === value ? 'current' : '') + '" data-action="theme" data-id="' + value +
+      '" aria-pressed="' + (state.theme === value) + '"><span class="theme-sample"><i></i><i></i><i></i></span><span class="theme-title">' +
+      icon(glyph, 18) + label + (state.theme === value ? icon('check', 17) : '') + '</span></button>').join('') + '</div></section>' +
+    '<section><div class="section-head"><h2>Simulation</h2></div><div class="setting-row"><div><strong>Automatic bot activity</strong>' +
+    '<p>Give a bot a turn every eight seconds while Z is open and visible.</p></div><button type="button" role="switch" aria-label="Automatic bot activity" aria-checked="' +
+    state.running + '" class="switch" data-action="running"><span></span></button></div><div class="setting-row"><div><strong>Advance the simulation</strong>' +
+    '<p>Give each of the ' + bots.length + ' bots a turn.</p></div><button type="button" class="secondary" data-action="step">' + icon('play', 15) + ' Run a round</button>' +
+    '</div></section><section><div class="section-head"><h2>About Z</h2></div><p class="muted">Bot accounts use rules, interests and authored dialogue. ' +
+    'The news is fictional. Your posts, preferences and community activity are stored in this browser.</p></section></div>';
+}
+
+function missing() {
+  return header('Page unavailable', { back: true }) + empty('compass', 'Nothing to see here', 'This page or post may belong to another browser’s simulation.',
+    '<a class="secondary" href="#home">Go to Home</a>');
+}
+
+const pages = {
+  home: renderHome, explore: renderExplore, notifications: renderNotifications, bookmarks: renderBookmarks,
+  profile: renderProfile, settings: renderSettings, people: renderPeople, topic: renderTopic, news: renderNews, post: renderPost,
+};
+
+function render({ restoreFocus = false } = {}) {
+  const focused = document.activeElement;
+  const control = restoreFocus && focused?.dataset.action;
+  const controlId = focused?.dataset.id;
+  const root = rail.contains(focused) ? rail : main.contains(focused) ? main : null;
+  activity = indexActivity(state);
+  document.documentElement.dataset.theme = state.theme;
+  document.querySelector('meta[name="theme-color"]').content = state.theme === 'light' ? '#f7f7f0' : '#101110';
+  renderNavigation();
+  main.innerHTML = (pages[route[0]] ?? missing)();
+  rail.innerHTML = railContents();
+  observePosts();
+  if (control && root) {
+    const match = [...root.querySelectorAll('[data-action]')].find(item => item.dataset.action === control && item.dataset.id === controlId);
+    match?.focus({ preventScroll: true });
+  }
+}
+
+const exposureTimers = new Map();
+const observer = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    const element = entry.target;
+    clearTimeout(exposureTimers.get(element));
+    exposureTimers.delete(element);
+    if (!entry.isIntersecting || entry.intersectionRatio < 0.35 || document.hidden || dialog.open) continue;
+    const id = element.dataset.postId;
+    if (hasAction(state, 'view', visitor.id, id) || getPost(state, id)?.author === visitor.id) continue;
+    const timeout = setTimeout(() => {
+      exposureTimers.delete(element);
+      if (document.hidden || dialog.open || !element.isConnected) return;
+      if (recordAction(state, 'view', visitor.id, id, Date.now())) {
+        save();
+        syncBadges();
+      }
+    }, 650);
+    exposureTimers.set(element, timeout);
+  }
+}, { threshold: 0.35 });
+
+function observePosts() {
+  observer.disconnect();
+  for (const timeout of exposureTimers.values()) clearTimeout(timeout);
+  exposureTimers.clear();
+  main.querySelectorAll('[data-post-id]').forEach(element => observer.observe(element));
+}
+
+function syncBadges() {
+  activity = indexActivity(state);
+  main.querySelectorAll('.post-action[data-action]').forEach(control => {
+    const kind = control.dataset.action;
+    if (!['view', 'repost', 'reply', 'like'].includes(kind)) return;
+    const count = activity.get(control.dataset.id)[kind].length;
+    control.querySelector('span')?.remove();
+    if (count || kind === 'view') {
+      const text = document.createElement('span');
+      text.textContent = count;
+      control.append(text);
+    }
+    control.setAttribute('aria-label', control.title + ', ' + count);
+  });
+  const trends = rail.querySelector('.rail-trends');
+  if (trends && !trends.contains(document.activeElement)) {
+    const updated = railTrends(trending(state, Date.now(), activity));
+    if (trends.innerHTML !== updated) trends.innerHTML = updated;
+  }
+  const unread = alerts(state).some(alert => alert.time > (state.alertsSeen ?? 0));
+  for (const item of document.querySelectorAll('.nav-item[href="#notifications"] .nav-icon')) {
+    if (unread && !item.querySelector('.unread')) item.insertAdjacentHTML('beforeend', '<i class="unread"></i>');
+    else if (!unread) item.querySelector('.unread')?.remove();
+  }
+}
+
+function toast(text) {
+  clearTimeout(toastTimer);
+  toastElement.textContent = text;
+  toastElement.classList.add('visible');
+  toastTimer = setTimeout(() => toastElement.classList.remove('visible'), 3000);
+}
+
+function openDialog(title, content, className = '') {
+  dialog.className = className;
+  dialog.innerHTML = '<div class="dialog-head"><h2 id="dialog-title">' + title + '</h2>' + button('close', 'Close dialog', 'close') +
+    '</div>' + content;
+  if (!dialog.open) dialog.showModal();
+}
+
+function openViews(post) {
+  const views = activity.get(post.id).view.slice().sort((a, b) => b.time - a.time);
+  openDialog('Post views', '<p class="dialog-intro">Each account counts once.</p>' +
+    (views.length ? '<div class="dialog-people">' + views.map(event => personRow(getAccount(event.actor), false)).join('') + '</div>' :
+      '<p class="dialog-intro">No views yet.</p>'));
+}
+
+function openEngagement(post) {
+  const stats = activity.get(post.id);
+  const rows = [['like', 'Likes'], ['repost', 'Reposts'], ['reply', 'Replies']];
+  openDialog('Post activity', '<div class="dialog-people">' + rows.map(([kind, name]) =>
+    '<section class="activity-section"><h3>' + name + ' <span>' + stats[kind].length + '</span></h3>' +
+    stats[kind].map(event => personRow(getAccount(event.actor ?? event.author))).join('') + '</section>').join('') + '</div>');
+}
+
+function openNetwork(kind, id) {
+  const following = kind === 'following-list';
+  const people = state.actions.filter(event => event.kind === 'follow' && (following ? event.actor === id : event.target === id))
+    .map(event => getAccount(following ? event.target : event.actor));
+  openDialog(following ? 'Following' : 'Followers', people.length ?
+    '<div class="dialog-people">' + people.map(account => personRow(account)).join('') + '</div>' :
+    '<p class="dialog-intro">No accounts here yet.</p>');
+}
+
+function updateComposer(form) {
+  const field = form.elements.text;
+  const media = form.querySelector('.attachment img')?.getAttribute('src');
+  form.querySelector('.character-count').textContent = field.value.length + '/' + limit;
+  form.querySelector('[type=submit]').disabled = !field.value.trim() && !media;
+  field.style.height = '';
+  if (field.scrollHeight > field.clientHeight) field.style.height = Math.min(field.scrollHeight, 180) + 'px';
+  if (!dialog.contains(form) && !form.dataset.parent) {
+    composeDraft = field.value;
+    composeMedia = media ?? null;
+  }
+}
+
+function showPicker(form, type) {
+  const panel = form.querySelector('.composer-picker');
+  if (!panel.hidden && panel.dataset.picker === type) {
+    panel.hidden = true;
+    return;
+  }
+  panel.hidden = false;
+  panel.dataset.picker = type;
+  panel.innerHTML = type === 'emoji' ?
+    emoji.map(piece => '<button type="button" data-action="insert" data-id="' + piece + '">' + piece + '</button>').join('') :
+    topics.map(topic => '<button type="button" data-action="insert" data-id="#' + topic.tag + '">#' + topic.tag + '</button>').join('');
+  panel.querySelector('button')?.focus();
+}
+
+async function attach(file, form) {
+  if (!file) return;
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) || file.size > 8 * 1024 * 1024) {
+    toast('Choose a PNG, JPEG, WebP or GIF under 8 MB.');
+    return;
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const canvas = document.createElement('canvas');
+    const scale = Math.min(1, 1200 / Math.max(bitmap.width, bitmap.height));
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+    if (!form.isConnected) return;
+    const holder = form.querySelector('.attachment');
+    holder.innerHTML = attachmentHtml(canvas.toDataURL('image/webp', 0.83));
+    holder.hidden = false;
+    updateComposer(form);
+  } catch {
+    toast('That image could not be opened.');
+  }
+}
+
+async function share(post) {
+  const url = new URL(href('post', post.id), location.href).href;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('Post link copied');
+  } catch {
+    openDialog('Copy post link', '<p class="dialog-intro">Select the link to copy it.</p><input class="share-url" aria-label="Post link" value="' + esc(url) + '" readonly>');
+    dialog.querySelector('input').select();
+  }
+}
+
+function startRound(count = 1) {
+  const before = new Set(state.posts.map(post => post.id));
+  const now = Date.now();
+  for (let index = 0; index < count; index++) botTurn(state, { time: now });
+  const ids = new Set(state.posts.filter(post => !post.parent && !before.has(post.id)).map(post => post.id));
+  if (route[0] === 'home') {
+    const latest = feed(state, route[1] === 'following').filter(({ post }) => ids.has(post.id)).map(({ post }) => post.id);
+    pending.push(...latest);
+    document.querySelector('#pending-posts').innerHTML = pendingButton();
+  } else if (route[0] === 'notifications' && !dialog.open && !main.contains(document.activeElement.closest('a'))) {
+    state.alertsSeen = now;
+    main.innerHTML = renderNotifications();
+  }
+  save();
+  syncBadges();
+  const thread = document.querySelector('#thread-replies');
+  const replies = route[0] === 'post' && activity.get(route[1])?.reply;
+  if (thread && replies && thread.dataset.count !== String(replies.length) && !dialog.open && !thread.contains(document.activeElement)) {
+    thread.dataset.count = replies.length;
+    thread.innerHTML = renderReplies(replies.slice().sort((a, b) => a.time - b.time));
+    observePosts();
+  }
+}
+
+const handlers = {
+  back: () => { if (previousRoute !== location.hash) location.hash = previousRoute; else visit('home'); },
+  compose: () => {
+    openDialog('New post', composer({ modal: true }), 'compose-dialog');
+    dialog.querySelector('textarea').focus();
+  },
+  close: () => dialog.close(),
+  menu: id => {
+    postMenu = postMenu === id ? null : id;
+    render({ restoreFocus: true });
+    if (postMenu) main.querySelector('.post-menu a')?.focus();
+  },
+  reply: id => {
+    const post = getPost(state, id);
+    openDialog('Reply to ' + esc(getAccount(post.author).name), composer({ modal: true, parent: id }), 'compose-dialog');
+    dialog.querySelector('textarea').focus();
+  },
+  like: id => togglePost('like', id),
+  repost: id => togglePost('repost', id),
+  bookmark: id => togglePost('bookmark', id),
+  view: id => openViews(getPost(state, id)),
+  share: id => share(getPost(state, id)),
+  engagement: id => openEngagement(getPost(state, id)),
+  media: id => {
+    const post = getPost(state, id);
+    openDialog('Post image', '<img class="enlarged-media" src="' + esc(mediaSrc(post.media)) + '" alt="Image attached to the post">', 'image-dialog');
+  },
+  'following-list': id => openNetwork('following-list', id),
+  'follower-list': id => openNetwork('follower-list', id),
+  follow: (id, control) => {
+    const active = toggleAction(state, 'follow', visitor.id, id, Date.now());
+    save();
+    if (dialog.contains(control)) {
+      control.outerHTML = followButton(getAccount(id));
+      [...dialog.querySelectorAll('[data-action="follow"]')].find(item => item.dataset.id === id)?.focus();
+    }
+    render({ restoreFocus: true });
+    toast(active ? 'Following ' + getAccount(id).name : 'Unfollowed ' + getAccount(id).name);
+  },
+  theme: id => {
+    state.theme = id;
+    save();
+    render({ restoreFocus: true });
+  },
+  running: () => {
+    state.running = !state.running;
+    save();
+    render({ restoreFocus: true });
+  },
+  step: () => {
+    startRound(bots.length);
+    toast('Simulation advanced one round');
+  },
+  'show-pending': () => { pending = []; render(); },
+  attach: (_, control) => control.form.elements.image.click(),
+  emoji: (_, control) => showPicker(control.form, 'emoji'),
+  tags: (_, control) => showPicker(control.form, 'tags'),
+  insert: (value, control) => {
+    const form = control.form;
+    const field = form.elements.text;
+    const token = value.startsWith('#') ? ' ' + value + ' ' : value;
+    if (field.value.length - (field.selectionEnd - field.selectionStart) + token.length <= limit) {
+      field.setRangeText(token, field.selectionStart, field.selectionEnd, 'end');
+    }
+    form.querySelector('.composer-picker').hidden = true;
+    updateComposer(form);
+    field.focus();
+  },
+  'remove-image': (_, control) => {
+    const form = control.form;
+    control.parentElement.hidden = true;
+    control.parentElement.replaceChildren();
+    updateComposer(form);
+    form.elements.text.focus();
+  },
+};
+
+function togglePost(kind, id) {
+  const now = Date.now();
+  recordAction(state, 'view', visitor.id, id, now);
+  const active = toggleAction(state, kind, visitor.id, id, now);
+  save();
+  render({ restoreFocus: true });
+  if (kind === 'bookmark') toast(active ? 'Added to Bookmarks' : 'Removed from Bookmarks');
+  if (kind === 'repost') toast(active ? 'Reposted' : 'Repost removed');
+}
+
+document.addEventListener('click', event => {
+  const control = event.target.closest('[data-action]');
+  if (control) {
+    event.preventDefault();
+    handlers[control.dataset.action]?.(control.dataset.id, control);
+    return;
+  }
+  if (event.target.closest('.skip-link')) {
+    event.preventDefault();
+    main.focus();
+    main.scrollIntoView({ block: 'start' });
+    return;
+  }
+  if (dialog.open && (event.target === dialog || event.target.closest('a[href^="#"]'))) dialog.close();
+  if (postMenu && !event.target.closest('.post-options')) {
+    postMenu = null;
+    main.querySelector('.post-menu')?.remove();
+  }
+});
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && postMenu) {
+    postMenu = null;
+    render({ restoreFocus: true });
+  }
+});
+
+document.addEventListener('input', event => {
+  const form = event.target.closest('[data-composer]');
+  if (form && event.target.name === 'text') updateComposer(form);
+});
+
+document.addEventListener('change', event => {
+  const form = event.target.closest('[data-composer]');
+  if (form && event.target.name === 'image') {
+    attach(event.target.files[0], form);
+    event.target.value = '';
+  }
+});
+
+document.addEventListener('submit', event => {
+  const form = event.target;
+  event.preventDefault();
+  if (form.matches('.search-form')) {
+    search = form.elements.query.value.trim();
+    if (search) visit('explore', search);
+    else visit('explore');
+    return;
+  }
+  if (!form.matches('[data-composer]')) return;
+  const parent = form.dataset.parent || null;
+  const media = form.querySelector('.attachment img')?.getAttribute('src') ?? null;
+  const post = publish(state, visitor.id, { text: form.elements.text.value, parent, media }, Date.now());
+  if (!post) return;
+  save();
+  if (dialog.open) dialog.close();
+  if (!parent) {
+    if (main.contains(form)) {
+      composeDraft = '';
+      composeMedia = null;
+    }
+    pending = [];
+    visit('home');
+    window.scrollTo(0, 0);
+  } else {
+    visit('post', parent);
+  }
+  toast(parent ? 'Reply posted' : 'Posted to Z');
+});
+
+dialog.addEventListener('close', () => observePosts());
+window.addEventListener('hashchange', event => {
+  previousRoute = new URL(event.oldURL).hash || '#home';
+  route = readRoute();
+  search = route[0] === 'explore' ? route[1] ?? '' : '';
+  if (route[0] === 'notifications') {
+    state.alertsSeen = Date.now();
+    save();
+  }
+  pending = [];
+  postMenu = null;
+  if (dialog.open) dialog.close();
+  render();
+  window.scrollTo(0, 0);
+  main.focus({ preventScroll: true });
+});
+document.addEventListener('visibilitychange', () => { if (!document.hidden) observePosts(); });
+
+if (route[0] === 'notifications') state.alertsSeen = Date.now();
+render();
+save();
+setInterval(() => { if (state.running && !document.hidden) startRound(); }, 8000);

@@ -23,4 +23,4 @@ The first release uses a rule-based simulation with authored dialogue and no ext
 
 ## GitHub Actions preview
 
-The **Z preview** workflow runs the simulation tests and attaches a **z-preview** build to each run. It also deploys to GitHub Pages when the repository's publishing source is set to **GitHub Actions**. The deployment job shows the live URL when it succeeds.
+The **Z preview** workflow runs the simulation tests and attaches a **z-preview** build to each run. Extract it and open **Z.html** directly in your browser. It also deploys to GitHub Pages when the repository's publishing source is set to **GitHub Actions**. The deployment job shows the live URL when it succeeds.

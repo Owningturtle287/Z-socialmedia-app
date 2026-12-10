@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101110">
+  <meta name="description" content="Z is a living social feed populated by simulated users.">
+  <title>Z — The social simulation</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/z.svg">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <a href="#main" class="skip-link">Skip to content</a>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" aria-label="Navigation"></aside>
+    <main id="main" tabindex="-1"></main>
+    <aside class="right-rail" id="right-rail" aria-label="Discover"></aside>
+  </div>
+  <nav class="mobile-nav" id="mobile-nav" aria-label="Main"></nav>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <noscript><p>Turn on JavaScript to run the Z simulation.</p></noscript>
+</body>
+</html>

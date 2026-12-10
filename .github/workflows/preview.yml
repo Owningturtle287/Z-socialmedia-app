@@ -1,0 +1,74 @@
+name: Z preview
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: z-preview
+          path: dist/Z.html
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v3
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: site/
+      - name: Preview links
+        run: |
+          {
+            echo 'Download **z-preview** from the artifacts on this run.'
+            echo 'Extract the download and open **Z.html** in a browser.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Check Pages is configured for GitHub Actions
+        id: pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if mode=$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq .build_type); then
+            echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=disabled" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$mode" != workflow ]; then
+            echo 'Enable Settings → Pages → Source → GitHub Actions, then rerun this job.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Deploy to GitHub Pages
+        id: deploy
+        if: steps.pages.outputs.mode == 'workflow'
+        uses: actions/deploy-pages@v4
+      - name: Add the live URL to this run
+        if: steps.deploy.outputs.page_url != ''
+        env:
+          PAGE_URL: ${{ steps.deploy.outputs.page_url }}
+        run: echo "[Open Z]($PAGE_URL)" >> "$GITHUB_STEP_SUMMARY"
