@@ -14,6 +14,7 @@ test('a contextual turn includes the thread, the human follow-up and related sou
   const state = newState(now);
   const root = publish(state, 'nova', { text: 'Looking for pictures from the new telescope', topic: 'science' }, now);
   const target = publish(state, 'you', { text: 'Does NASA have more telescope observations?', parent: root.id }, now + 100);
+  state.modelSpeakers = ['nova'];
   const plan = planTurn(state, [headline], { target, random: () => 0 });
   assert.equal(plan.bot.id, 'nova');
   const context = JSON.parse(plan.prompt[1].content);

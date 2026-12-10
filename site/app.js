@@ -789,7 +789,7 @@ async function generateTurn(requestOnly = false) {
   if (modelBusy || modelState.status !== 'ready' || document.hidden || (requestOnly && !requestedReplies.length)) return;
   const request = requestedReplies[0];
   const target = request ? getPost(state, request.id) : null;
-  const plan = planTurn(state, snapshot.stories, { target });
+  const plan = planTurn(state, snapshot.stories, { target, preferThreadPeer: !request?.attempts });
   if (!plan) {
     if (request) requestedReplies.shift();
     return;

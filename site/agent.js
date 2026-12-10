@@ -59,14 +59,14 @@ export function audienceFor(state, post, { random = Math.random, exclude = new S
       (viewers.has(bot.id) ? 0.3 : 1), random);
 }
 
-export function planTurn(state, news, { target = null, random = Math.random } = {}) {
+export function planTurn(state, news, { target = null, random = Math.random, preferThreadPeer = true } = {}) {
   const recent = state.posts.filter(post => !post.parent).slice(-32);
   if (target && !getPost(state, target.id)) return null;
   const reference = target ?? selectByWeight(recent, post => post.author === visitor.id ? 4 : 1, random);
   const lastTurns = new Set(state.modelSpeakers ?? []);
   const replied = target ? new Set(state.posts.filter(post => post.parent === target.id).map(post => post.author)) : new Set();
   const earlierSpeaker = target?.parent && getAccount(getPost(state, target.parent)?.author);
-  const bot = earlierSpeaker?.bot && !replied.has(earlierSpeaker.id) && !lastTurns.has(earlierSpeaker.id) && random() < 0.8 ?
+  const bot = preferThreadPeer && earlierSpeaker?.bot && !replied.has(earlierSpeaker.id) && random() < 0.9 ?
     earlierSpeaker : reference ? audienceFor(state, reference, { random, exclude: new Set([...lastTurns, ...replied]) }) : bots[0];
   if (!bot) return null;
   const own = state.posts.filter(post => post.author === bot.id).slice(-4).map(describePost);
