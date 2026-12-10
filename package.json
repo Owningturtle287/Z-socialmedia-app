@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node serve.js",
     "test": "node --test",
-    "build": "node build.mjs"
+    "build": "node build.mjs",
+    "news": "node scripts/refresh-world.mjs"
   },
   "devDependencies": {
     "esbuild": "0.27.3"

@@ -1,11 +1,17 @@
 import { bots, topics, visitor } from './community.js';
 import {
-  alerts, botTurn, feed, getAccount, getPost, getTopic, hasAction, indexActivity, limit,
+  alerts, communityWave, feed, getAccount, getPost, getTopic, hasAction, indexActivity, limit,
   newState, publish, recordAction, toggleAction, trending,
 } from './simulation.js';
 import { icon } from './icons.js';
+import { bannerStyle, portrait } from './portrait.js';
+import { applyTurn, planTurn } from './agent.js';
+import { loadDeviceModel, runDeviceModel } from './device-model.js';
+import { ingestWorld, rankedNews } from './world.js';
 
 const storageKey = 'z-social-state-v1';
+const worldKey = 'z-social-news-v2';
+const pageSize = 32;
 const main = document.querySelector('#main');
 const sidebar = document.querySelector('#sidebar');
 const mobileNav = document.querySelector('#mobile-nav');
@@ -16,6 +22,7 @@ const emoji = ['✨', '🫠', '🫶', '😭', '👀', '💀', '💚', '🎧', '�
 const nav = [
   ['home', 'Home', 'home'],
   ['explore', 'Explore', 'compass'],
+  ['news', 'News', 'news'],
   ['notifications', 'Notifications', 'bell'],
   ['bookmarks', 'Bookmarks', 'bookmark'],
   ['profile/you', 'Profile', 'user'],
@@ -23,6 +30,11 @@ const nav = [
 ];
 
 let state = loadState();
+let snapshot = initWorld();
+let modelState = { status: 'idle', progress: 0, error: '' };
+let modelBusy = false;
+let requestedReplies = [];
+let automaticTurn = 0;
 let activity = indexActivity(state);
 let route = readRoute();
 let search = route[0] === 'explore' ? route[1] ?? '' : '';
@@ -42,6 +54,17 @@ function loadState() {
     // The simulation can still run with in-memory state.
   }
   return newState();
+}
+
+function initWorld() {
+  const embedded = document.querySelector('#z-world')?.textContent;
+  try {
+    const cached = JSON.parse(localStorage.getItem(worldKey));
+    const payload = embedded ? JSON.parse(embedded) : null;
+    return ingestWorld(state, (payload?.updated ?? 0) >= (cached?.updated ?? 0) ? payload : cached);
+  } catch {
+    return ingestWorld(state, null);
+  }
 }
 
 function save() {
@@ -85,7 +108,9 @@ function atlas(index) {
 }
 
 function avatar(account, size = '', linked = false) {
-  const art = '<span class="avatar ' + size + '" style="' + atlas(account.avatar) + '" aria-hidden="true"></span>';
+  const art = account.art === 'illustrated'
+    ? '<span class="avatar avatar-illustrated ' + size + '" aria-hidden="true">' + portrait(account.avatar) + '</span>'
+    : '<span class="avatar ' + size + '" style="' + atlas(account.avatar) + '" aria-hidden="true"></span>';
   return linked ? '<a class="avatar-link" href="' + href('profile', account.id) + '" aria-label="' + esc(account.name) + ' profile">' + art + '</a>' : art;
 }
 
@@ -166,7 +191,7 @@ function renderNavigation() {
     '</nav><button type="button" class="primary new-post" data-action="compose">' + icon('plus', 20) + '<span>New post</span></button>' +
     '<a class="my-account" href="#profile/you">' + avatar(visitor, 'avatar-small') + '<span class="my-account-label"><strong>You</strong>' +
     '<small>@you</small></span>' + icon('more', 17) + '</a></div>';
-  mobileNav.innerHTML = nav.filter(([path]) => path !== 'settings').map(item => navLink(item, true)).join('');
+  mobileNav.innerHTML = nav.filter(([path]) => !['settings', 'news'].includes(path)).map(item => navLink(item, true)).join('');
 }
 
 function followButton(account) {
@@ -195,15 +220,24 @@ function railContents() {
   return (route[0] === 'explore' ? '' : searchForm('rail-search')) +
     '<section class="live-card"><div class="live-title"><span>' + icon('pulse', 15) + ' THE SIMULATION</span><span class="live-status ' +
     (!state.running ? 'paused' : '') + '"><i></i>' + (state.running ? 'LIVE' : 'PAUSED') +
-    '</span></div><h2>Life on the timeline<span>.</span></h2><p>' + bots.length +
-    ' bots are ' + (state.running ? 'posting, scrolling and finding their people.' : 'on pause. Pick up where they left off any time.') +
+    '</span></div><h2>Life on the timeline<span>.</span></h2><p>' + new Intl.NumberFormat().format(bots.length) +
+    ' bot profiles · ' + (state.running ? 'Browsing and engaging now.' : 'Community activity paused.') +
     '</p><a href="#settings">Simulation controls ' + icon('arrow', 15) + '</a></section>' +
     '<section class="panel"><div class="panel-head"><h2>Trending on Z</h2><span>' + icon('trend', 18) + '</span></div>' +
     '<div class="rail-trends">' + railTrends(stats) + '</div>' +
     '<a class="panel-link" href="#explore">Explore what’s trending ' + icon('arrow', 15) + '</a></section>' +
+    '<div class="rail-news">' + railNews() + '</div>' +
     (recommended.length ? '<section class="panel suggestions"><div class="panel-head"><h2>People to follow</h2></div>' +
       recommended.map(account => personRow(account)).join('') + '<a class="panel-link" href="#people">Find more people ' + icon('arrow', 15) + '</a></section>' : '') +
     '<footer class="rail-footer"><a href="#settings">About the simulation</a><span>Z SOCIAL</span></footer>';
+}
+
+function railNews() {
+  const stories = rankedNews(snapshot.stories, state, activity).slice(0, 3);
+  if (!stories.length) return '';
+  return '<section class="panel news-rail-panel"><div class="panel-head"><h2>In the news</h2><span>' + icon('news', 17) + '</span></div>' +
+    stories.map(story => headlineCard(story, true)).join('') +
+    '<a class="panel-link" href="#news">More headlines ' + icon('arrow', 15) + '</a></section>';
 }
 
 function railTrends(stats) {
@@ -242,12 +276,18 @@ function postCard(post, { reposter, detail = false } = {}) {
     (post.text ? '<div class="post-copy">' + rawText(post.text) + '</div>' : '') +
     (topic && !post.parent && !post.text.toLowerCase().includes('#' + topic.tag.toLowerCase()) ?
       '<a class="hashtag post-topic" href="' + href('topic', topic.id) + '">#' + esc(topic.tag) + '</a>' : '') +
+    (post.source ? sourceCard(post.source) : '') +
     (media ? '<button type="button" class="post-media ' + (post.media === 'after-hours' ? 'wide' : '') + '" data-action="media" data-id="' +
       post.id + '" aria-label="Open image"><img src="' + esc(media) + '" alt="' + alt + '"' +
       (post.media === 'after-hours' ? ' width="1320" height="550"' : '') + '></button>' : '') +
     '<div class="post-actions">' + action('reply', 'reply', 'Reply', post, stats) + action('repost', 'repost', 'Repost', post, stats) +
     action('like', 'like', 'Like', post, stats) + action('view', 'view', 'Views', post, stats) + '<div class="post-actions-end">' +
     action('bookmark', 'bookmark', 'Bookmark', post, stats) + action('share', 'share', 'Share', post, stats) + '</div></div></div></div></article>';
+}
+
+function sourceCard(story) {
+  return '<a class="post-source" href="' + href('news', story.id) + '">' + icon('news', 17) + '<span><small>' +
+    esc(story.publisher) + '</small><strong>' + esc(story.title) + '</strong></span>' + icon('diagonal', 14) + '</a>';
 }
 
 function composer({ modal = false, parent = '' } = {}) {
@@ -272,6 +312,10 @@ function attachmentHtml(media) {
 function renderHome() {
   const tab = route[1] === 'following' ? 'following' : 'for-you';
   const items = feed(state, tab === 'following').filter(({ post }) => !pending.includes(post.id));
+  if (tab === 'for-you' && items.length > 3) {
+    const firstNews = items.findIndex(({ post }) => post.source && Date.now() - post.time < 48 * 3600000);
+    if (firstNews > 2) items.splice(2, 0, ...items.splice(firstNews, 1));
+  }
   return header('Home', { aside: liveBadge() }) + links([
     ['For you', '#home', 'for-you'], ['Following', '#home/following', 'following'],
   ], tab) + composer() + '<div id="pending-posts">' + pendingButton() + '</div>' +
@@ -285,9 +329,12 @@ function pendingButton() {
   return '<button type="button" class="pending-button" data-action="show-pending">Show ' + numberOf(count, 'new post') + '</button>';
 }
 
-function newsCard(topic) {
-  return '<a class="news-card" href="' + href('news', topic.id) + '"><div class="news-art" style="' + atlas(topic.art) + '"></div>' +
-    '<div class="news-card-text"><span>' + esc(topic.category) + '</span><h3>' + esc(topic.headline) + '</h3></div></a>';
+function headlineCard(story, compact = false) {
+  const topic = getTopic(story.topic);
+  return '<a href="' + href('news', story.id) + '" class="headline-card' + (compact ? ' compact' : '') + '">' +
+    '<span class="headline-icon">' + icon(story.topic === 'science' ? 'spark' : 'news', 18) + '</span><span><small>' +
+    esc(story.publisher) + ' · ' + esc(relative(story.publishedAt)) + (compact ? '' : ' · ' + esc(topic.category)) +
+    '</small><strong>' + esc(story.title) + '</strong></span>' + icon('diagonal', 15) + '</a>';
 }
 
 function renderExplore() {
@@ -297,24 +344,30 @@ function renderExplore() {
   let content;
   if (query) {
     const matchingPeople = bots.filter(account => [account.name, account.handle, account.bio].join(' ').toLowerCase().includes(query));
+    const matchingNews = snapshot.stories.filter(story => [story.title, story.publisher, getTopic(story.topic).category].join(' ').toLowerCase().includes(query));
     const matchingPosts = [...state.posts].reverse().filter(post => !post.parent &&
       [post.text, getTopic(post.topic)?.tag, getAccount(post.author).handle].join(' ').toLowerCase().includes(query));
     const matchingTopics = topics.filter(topic => [topic.category, topic.tag, topic.headline].join(' ').toLowerCase().includes(query));
     const resultSections = [
-      section !== 'posts' && section !== 'topics' && matchingPeople.length ?
-        '<section class="results-group"><h2>People</h2>' + matchingPeople.map(account => personRow(account, true)).join('') + '</section>' : '',
-      section !== 'posts' && section !== 'people' && matchingTopics.length ?
+      (section === 'all' || section === 'people') && matchingPeople.length ?
+        '<section class="results-group"><h2>People</h2>' + matchingPeople.slice(0, 30).map(account => personRow(account, true)).join('') + '</section>' : '',
+      (section === 'all' || section === 'topics') && matchingTopics.length ?
         '<section class="results-group"><h2>Topics</h2>' + matchingTopics.map(topic => '<a class="topic-result" href="' +
           href('topic', topic.id) + '">#' + esc(topic.tag) + icon('arrow', 16) + '</a>').join('') + '</section>' : '',
-      section !== 'people' && section !== 'topics' && matchingPosts.length ?
+      (section === 'all' || section === 'news') && matchingNews.length ?
+        '<section class="results-group"><h2>News</h2>' + matchingNews.slice(0, 24).map(story => headlineCard(story)).join('') + '</section>' : '',
+      (section === 'all' || section === 'posts') && matchingPosts.length ?
         '<section class="results-posts"><h2>Posts</h2>' + matchingPosts.map(post => postCard(post)).join('') + '</section>' : '',
     ].join('');
     content = links([['All', href('explore', search), 'all'], ['Posts', href('explore', search, 'posts'), 'posts'],
-      ['People', href('explore', search, 'people'), 'people'], ['Topics', href('explore', search, 'topics'), 'topics']], section) +
+      ['People', href('explore', search, 'people'), 'people'], ['Topics', href('explore', search, 'topics'), 'topics'],
+      ['News', href('explore', search, 'news'), 'news']], section) +
       (resultSections || empty('search', 'Nothing found', 'Try a different name, topic or word.'));
   } else {
-    content = '<section class="explore-section"><div class="section-head"><h2>In-world news</h2><span>Fictional stories</span></div>' +
-      '<div class="news-grid">' + stats.topics.slice(0, 4).map(newsCard).join('') + '</div></section>' +
+    const stories = rankedNews(snapshot.stories, state, activity).slice(0, 5);
+    content = '<section class="explore-section"><div class="section-head"><h2>Trending news</h2><a class="inline-link news-more" href="#news">All news ' +
+      icon('arrow', 15) + '</a></div>' + (stories.length ? stories.map(story => headlineCard(story)).join('') :
+        '<p class="muted">Live headlines are unavailable right now.</p>') + '</section>' +
       '<section class="explore-section"><div class="section-head"><h2>Trending topics</h2></div><div class="topic-grid">' +
       stats.topics.map(trendRow).join('') + '</div></section><div class="section-head section-pad"><h2>Trending posts</h2></div>' +
       stats.posts.slice(0, 15).map(post => postCard(post)).join('');
@@ -326,15 +379,39 @@ function renderExplore() {
 function renderTopic() {
   const topic = getTopic(route[1]);
   if (!topic) return missing();
-  const posts = [...state.posts].reverse().filter(post => !post.parent && post.topic === topic.id);
+  const posts = state.posts.filter(post => !post.parent && post.topic === topic.id).sort((a, b) => b.time - a.time);
+  const headlines = rankedNews(snapshot.stories.filter(story => story.topic === topic.id), state, activity).slice(0, 3);
   return header('#' + topic.tag, { back: true }) + '<div class="topic-feature"><span class="eyebrow">' + esc(topic.category) +
-    '</span><h2>' + esc(topic.headline) + '</h2><a class="inline-link" href="' + href('news', topic.id) + '">Read the story ' +
-    icon('arrow', 16) + '</a></div>' + posts.map(post => postCard(post)).join('');
+    '</span>' + (topic.headline ? '<h2>' + esc(topic.headline) + '</h2>' : '') +
+    (headlines.length ? headlines.map(story => headlineCard(story)).join('') : '') + '</div>' +
+    posts.map(post => postCard(post)).join('');
 }
 
 function renderNews() {
+  if (!route[1]) {
+    const stories = rankedNews(snapshot.stories, state, activity);
+    return header('News', { aside: '<span class="news-live">' + icon('news', 15) + ' REAL-WORLD</span>' }) +
+      '<section class="explore-section"><div class="section-head"><h2>Top headlines</h2>' +
+      (snapshot.updated ? '<span>Updated ' + relative(snapshot.updated) + '</span>' : '') + '</div>' +
+      (stories.length ? stories.map(story => headlineCard(story)).join('') :
+        '<p class="muted">Live headlines are unavailable right now.</p>') + '</section>';
+  }
+  const current = snapshot.stories.find(story => story.id === route[1]) ??
+    state.posts.find(post => post.source?.id === route[1])?.source;
+  if (current) {
+    const reactions = state.posts.filter(post => !post.parent && post.source?.id === current.id)
+      .sort((a, b) => b.time - a.time);
+    return header('News', { back: true }) + '<article class="news-detail"><span class="eyebrow">' +
+      esc(current.publisher) + ' · ' + esc(getTopic(current.topic).category) + '</span><h2>' + esc(current.title) +
+      '</h2><p class="muted">' + esc(new Date(current.publishedAt).toLocaleString()) + '</p>' +
+      '<a class="secondary" href="' + esc(current.url) + '" target="_blank" rel="noopener noreferrer">Read at ' +
+      esc(current.publisher) + icon('diagonal', 15) + '</a></article>' +
+      '<div class="section-head section-pad"><h2>Conversation on Z</h2></div>' +
+      (reactions.length ? reactions.map(post => postCard(post)).join('') :
+        '<p class="muted section-pad">There are no posts about this story yet.</p>');
+  }
   const topic = getTopic(route[1]);
-  if (!topic) return missing();
+  if (!topic?.headline) return missing();
   return header('In-world news', { back: true }) + '<article class="story"><div class="story-art" style="' + atlas(topic.art) +
     '"></div><div class="story-content"><span class="eyebrow">FICTIONAL · ' + esc(topic.category) + '</span><h2>' + esc(topic.headline) +
     '</h2><p>' + esc(topic.brief) + '</p><a class="inline-link" href="' + href('topic', topic.id) + '">Read the conversation ' +
@@ -353,7 +430,9 @@ function renderProfile() {
     ownPosts.filter(post => section === 'replies' ? post.parent : !post.parent).sort((a, b) => b.time - a.time);
   return header(account.name, { back: true, aside: account.id === visitor.id ?
     '<a class="icon-button" href="#settings" aria-label="Settings" title="Settings">' + icon('gear') + '</a>' : '' }) +
-    '<section class="profile"><div class="profile-banner" style="' + atlas(account.avatar) + '"></div><div class="profile-body">' +
+    '<section class="profile"><div class="profile-banner ' + (account.art === 'illustrated' ? 'profile-banner-illustrated' : '') +
+    '" style="' + (account.art === 'illustrated' ? bannerStyle(account.avatar) : atlas(account.avatar)) +
+    '"></div><div class="profile-body">' +
     '<div class="profile-top">' + avatar(account, 'avatar-profile') + (account.bot ? followButton(account) : '') +
     '</div><h2>' + esc(account.name) + botLabel(account) + '</h2><span class="handle">@' + esc(account.handle) + '</span><p>' +
     esc(account.bio) + '</p><div class="network"><button type="button" data-action="following-list" data-id="' + account.id +
@@ -386,7 +465,15 @@ function renderBookmarks() {
 }
 
 function renderPeople() {
-  return header('People', { back: true }) + '<div class="people-list">' + bots.map(account => personRow(account, true)).join('') + '</div>';
+  const page = Math.max(1, Math.min(Math.ceil(bots.length / pageSize), Number.parseInt(route[1], 10) || 1));
+  const first = (page - 1) * pageSize;
+  const people = bots.slice(first, first + pageSize);
+  return header('People', { back: true }) + '<div class="people-directory"><p class="muted">' + new Intl.NumberFormat().format(bots.length) +
+    ' bot profiles</p><a class="inline-link" href="#explore">Search profiles ' + icon('arrow', 15) + '</a></div>' +
+    '<div class="people-list">' + people.map(account => personRow(account, true)).join('') + '</div><nav class="people-pagination" aria-label="People pages">' +
+    (page > 1 ? '<a class="secondary" href="' + href('people', page - 1) + '">Previous</a>' : '<span></span>') +
+    '<span>Page ' + page + ' of ' + Math.ceil(bots.length / pageSize) + '</span>' +
+    (first + pageSize < bots.length ? '<a class="secondary" href="' + href('people', page + 1) + '">Next</a>' : '<span></span>') + '</nav>';
 }
 
 function renderPost() {
@@ -395,13 +482,40 @@ function renderPost() {
   const parent = getPost(state, post.parent);
   const replies = activity.get(post.id).reply.slice().sort((a, b) => a.time - b.time);
   return header('Post', { back: true }) + (parent ? '<div class="thread-parent">' + postCard(parent) + '</div>' : '') +
-    postCard(post, { detail: true }) + composer({ parent: post.id }) +
-    '<div class="section-head section-pad"><h2>Replies</h2></div><div id="thread-replies" data-count="' + replies.length + '">' +
+    postCard(post, { detail: true }) + (post.author === visitor.id ?
+      '<div class="reply-tools"><button type="button" class="secondary" data-action="request-reply" data-id="' + post.id + '">' +
+      icon('spark', 15) + ' Invite an AI reply</button><span id="reply-status" class="muted" role="status">' + replyStatus(post.id) + '</span></div>' : '') +
+    composer({ parent: post.id }) +
+    '<div class="section-head section-pad"><h2>Replies</h2></div><div id="thread-replies" data-count="' + threadSize(replies) + '">' +
     renderReplies(replies) + '</div>';
 }
 
+function threadSize(replies) {
+  return replies.length + replies.reduce((total, reply) => total + activity.get(reply.id).reply.length, 0);
+}
+
 function renderReplies(replies) {
-  return replies.length ? replies.map(reply => postCard(reply)).join('') : '<p class="muted section-pad">No replies yet.</p>';
+  if (!replies.length) return '<p class="muted section-pad">No replies yet.</p>';
+  return replies.map(reply => {
+    const branch = activity.get(reply.id).reply;
+    return postCard(reply) + (branch.length ? '<div class="thread-branch">' + branch.map(post => postCard(post)).join('') + '</div>' : '');
+  }).join('');
+}
+
+function modelControls() {
+  const controls = '<button type="button" class="secondary" data-action="model-enable">' + icon('spark', 15) +
+    (modelState.status === 'failed' ? ' Retry' : ' Enable AI replies') + '</button>';
+  const descriptions = {
+    idle: 'Download a local language model to enable conversations in this browser. Requires WebGPU and a first-time download of about 2 GB.',
+    loading: 'Downloading and starting the model. ' + modelState.progress + '%',
+    failed: modelState.error,
+    ready: 'The on-device model can now read threads and respond in character. Your conversations stay in this browser.',
+  };
+  return '<div class="setting-row ai-settings"><div><strong>Contextual AI replies</strong><p>' +
+    esc(descriptions[modelState.status]) + '</p></div>' +
+    (modelState.status === 'ready' ? '<span class="live-badge"><i></i> READY</span>' :
+      (modelState.status === 'loading' ? '<progress max="100" value="' + modelState.progress + '" aria-label="AI model loading"></progress>' : controls)) +
+    '</div>';
 }
 
 function renderSettings() {
@@ -411,11 +525,13 @@ function renderSettings() {
       '" aria-pressed="' + (state.theme === value) + '"><span class="theme-sample"><i></i><i></i><i></i></span><span class="theme-title">' +
       icon(glyph, 18) + label + (state.theme === value ? icon('check', 17) : '') + '</span></button>').join('') + '</div></section>' +
     '<section><div class="section-head"><h2>Simulation</h2></div><div class="setting-row"><div><strong>Automatic bot activity</strong>' +
-    '<p>Give a bot a turn every eight seconds while Z is open and visible.</p></div><button type="button" role="switch" aria-label="Automatic bot activity" aria-checked="' +
-    state.running + '" class="switch" data-action="running"><span></span></button></div><div class="setting-row"><div><strong>Advance the simulation</strong>' +
-    '<p>Give each of the ' + bots.length + ' bots a turn.</p></div><button type="button" class="secondary" data-action="step">' + icon('play', 15) + ' Run a round</button>' +
-    '</div></section><section><div class="section-head"><h2>About Z</h2></div><p class="muted">Bot accounts use rules, interests and authored dialogue. ' +
-    'The news is fictional. Your posts, preferences and community activity are stored in this browser.</p></section></div>';
+    '<p>Community members browse and react while Z is visible.</p></div><button type="button" role="switch" aria-label="Automatic bot activity" aria-checked="' +
+    state.running + '" class="switch" data-action="running"><span></span></button></div><div id="model-controls">' + modelControls() +
+    '</div><div class="setting-row"><div><strong>Advance the simulation</strong>' +
+    '<p>Let a new group browse. If the model is ready, one bot can also decide how to join in.</p></div><button type="button" class="secondary" data-action="step">' +
+    icon('play', 15) + ' Run a round</button></div></section><section><div class="section-head"><h2>About Z</h2></div><p class="muted">' +
+    'Public headlines and AI-written news reactions are refreshed by GitHub Actions. Your posts, preferences and community activity are stored in this browser.' +
+    '</p></section></div>';
 }
 
 function missing() {
@@ -600,11 +716,9 @@ async function share(post) {
   }
 }
 
-function startRound(count = 1) {
-  const before = new Set(state.posts.map(post => post.id));
+function refreshActivity(newPosts = []) {
   const now = Date.now();
-  for (let index = 0; index < count; index++) botTurn(state, { time: now });
-  const ids = new Set(state.posts.filter(post => !post.parent && !before.has(post.id)).map(post => post.id));
+  const ids = new Set(newPosts.filter(post => !post.parent).map(post => post.id));
   if (route[0] === 'home') {
     const latest = feed(state, route[1] === 'following').filter(({ post }) => ids.has(post.id)).map(({ post }) => post.id);
     pending.push(...latest);
@@ -617,10 +731,109 @@ function startRound(count = 1) {
   syncBadges();
   const thread = document.querySelector('#thread-replies');
   const replies = route[0] === 'post' && activity.get(route[1])?.reply;
-  if (thread && replies && thread.dataset.count !== String(replies.length) && !dialog.open && !thread.contains(document.activeElement)) {
-    thread.dataset.count = replies.length;
+  if (thread && replies && thread.dataset.count !== String(threadSize(replies)) && !dialog.open && !thread.contains(document.activeElement)) {
+    thread.dataset.count = threadSize(replies);
     thread.innerHTML = renderReplies(replies.slice().sort((a, b) => a.time - b.time));
     observePosts();
+  }
+}
+
+function startRound(count = 6) {
+  communityWave(state, count);
+  refreshActivity();
+}
+
+function replyStatus(id) {
+  const request = requestedReplies.find(item => item.id === id);
+  return request && modelState.status === 'ready' ? 'A bot is reading the conversation…' : '';
+}
+
+function updateModelControls() {
+  const settings = document.querySelector('#model-controls');
+  if (settings) settings.innerHTML = modelControls();
+}
+
+function requestReply(post) {
+  if (!post || post.author !== visitor.id) return;
+  if (!requestedReplies.some(item => item.id === post.id)) requestedReplies.push({ id: post.id, attempts: 0 });
+  requestedReplies = requestedReplies.slice(-5);
+  if (modelState.status !== 'ready') return;
+  const status = document.querySelector('#reply-status');
+  if (status) status.textContent = replyStatus(post.id);
+  void generateTurn(true);
+}
+
+async function enableModel() {
+  if (modelState.status === 'loading' || modelState.status === 'ready') return;
+  modelState = { status: 'loading', progress: 0, error: '' };
+  updateModelControls();
+  try {
+    await loadDeviceModel(progress => {
+      if (modelState.progress === progress) return;
+      modelState.progress = progress;
+      updateModelControls();
+    });
+    modelState.status = 'ready';
+    toast('Contextual AI replies are ready');
+    if (requestedReplies.length) void generateTurn(true);
+  } catch (error) {
+    modelState.status = 'failed';
+    modelState.error = !navigator.gpu ? 'This browser or device does not support WebGPU. Try a WebGPU-enabled desktop browser.' :
+      'The model could not start. Check your connection and available GPU memory, then retry.';
+    console.warn('Z model startup:', error instanceof Error ? error.message : 'Unknown error');
+  }
+  updateModelControls();
+}
+
+async function generateTurn(requestOnly = false) {
+  if (modelBusy || modelState.status !== 'ready' || document.hidden || (requestOnly && !requestedReplies.length)) return;
+  const request = requestedReplies[0];
+  const target = request ? getPost(state, request.id) : null;
+  const plan = planTurn(state, snapshot.stories, { target });
+  if (!plan) {
+    if (request) requestedReplies.shift();
+    return;
+  }
+  modelBusy = true;
+  let result;
+  let retry = false;
+  try {
+    const output = await runDeviceModel(plan.prompt);
+    result = applyTurn(state, plan, output);
+    retry = request && !result && request.attempts < 1;
+    if (retry) request.attempts++;
+    refreshActivity(result?.post ? [result.post] : []);
+  } catch {
+    if (request) toast('The model could not finish this reply.');
+  } finally {
+    modelBusy = false;
+    if (request && !retry) requestedReplies = requestedReplies.filter(item => item !== request);
+    const status = document.querySelector('#reply-status');
+    if (status && route[1] === target?.id) status.textContent = replyStatus(target.id);
+    if (requestedReplies.length) void generateTurn(true);
+  }
+}
+
+async function loadNews({ initial = false } = {}) {
+  if (location.protocol === 'file:') return;
+  try {
+    const response = await fetch(new URL('./world.json', location.href), { cache: 'no-cache', signal: AbortSignal.timeout(12000) });
+    if (!response.ok) return;
+    const payload = await response.json();
+    if (Number.isFinite(snapshot.updated) && (!Number.isFinite(payload?.updated) || payload.updated < snapshot.updated)) return;
+    snapshot = ingestWorld(state, payload);
+    try { localStorage.setItem(worldKey, JSON.stringify(payload)); } catch { /* Current news still renders. */ }
+    if (!dialog.open && !['TEXTAREA', 'INPUT'].includes(document.activeElement.tagName) &&
+        (initial || ['news', 'explore'].includes(route[0]))) {
+      save();
+      render({ restoreFocus: true });
+    } else {
+      const section = rail.querySelector('.rail-news');
+      if (section) section.innerHTML = railNews();
+      refreshActivity(snapshot.newPosts);
+    }
+  } catch {
+    // Existing headlines retain their original timestamp.
   }
 }
 
@@ -674,8 +887,18 @@ const handlers = {
     render({ restoreFocus: true });
   },
   step: () => {
-    startRound(bots.length);
+    startRound(24);
+    void generateTurn();
     toast('Simulation advanced one round');
+  },
+  'model-enable': () => { void enableModel(); },
+  'request-reply': id => {
+    const post = getPost(state, id);
+    requestReply(post);
+    if (modelState.status !== 'ready') {
+      visit('settings');
+      toast('Enable AI replies to join conversations.');
+    }
   },
   'show-pending': () => { pending = []; render(); },
   attach: (_, control) => control.form.elements.image.click(),
@@ -778,6 +1001,7 @@ document.addEventListener('submit', event => {
   } else {
     visit('post', parent);
   }
+  if (modelState.status === 'ready' && state.running) requestReply(post);
   toast(parent ? 'Reply posted' : 'Posted to Z');
 });
 
@@ -797,9 +1021,20 @@ window.addEventListener('hashchange', event => {
   window.scrollTo(0, 0);
   main.focus({ preventScroll: true });
 });
-document.addEventListener('visibilitychange', () => { if (!document.hidden) observePosts(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    observePosts();
+    if (requestedReplies.length) void generateTurn(true);
+  }
+});
 
 if (route[0] === 'notifications') state.alertsSeen = Date.now();
 render();
 save();
-setInterval(() => { if (state.running && !document.hidden) startRound(); }, 8000);
+void loadNews({ initial: true });
+setInterval(() => { if (!document.hidden) void loadNews(); }, 10 * 60 * 1000);
+setInterval(() => {
+  if (!state.running || document.hidden) return;
+  startRound();
+  if (++automaticTurn % 4 === 0 || requestedReplies.length) void generateTurn();
+}, 8000);

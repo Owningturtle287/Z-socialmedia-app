@@ -140,3 +140,84 @@ export const generalReplies = [
   'needed a thought like this in my feed today.', 'this is going to stick with me for a while.',
   'i feel like there’s a whole story here.', 'curious to see where this goes.',
 ];
+
+export const newsTopics = [
+  { id: 'world', tag: 'WorldNews', category: 'World news' },
+  { id: 'tech', tag: 'TechNews', category: 'Technology' },
+  { id: 'science', tag: 'ScienceNews', category: 'Science' },
+  { id: 'culture', tag: 'CultureNews', category: 'Culture' },
+];
+topics.push(...newsTopics);
+
+const givenNames = [
+  'Amina', 'Alex', 'Amara', 'Amir', 'Ana', 'Aria', 'Asa', 'Aya', 'Bea', 'Cam', 'Carmen', 'Casey',
+  'Dani', 'Danis', 'Eli', 'Ellis', 'Emery', 'Esther', 'Ezra', 'Harper', 'Idris', 'Indra', 'Jade', 'Jae',
+  'Jo', 'Jordan', 'Juno', 'Kaya', 'Kian', 'Lena', 'Leon', 'Lina', 'Lucia', 'Luis', 'Malik', 'Maya',
+  'Mina', 'Morgan', 'Nadia', 'Noah', 'Nora', 'Omar', 'Paloma', 'Quinn', 'Remy', 'Robin', 'Rory', 'Sage',
+  'Sam', 'Sana', 'Shay', 'Sid', 'Sofia', 'Sydney', 'Talia', 'Theo', 'Uma', 'Val', 'Wren', 'Zara',
+];
+const familyNames = [
+  'Adebayo', 'Ali', 'Bennett', 'Brooks', 'Cruz', 'Davis', 'Diaz', 'Flores', 'García', 'Haddad',
+  'Hale', 'Ito', 'James', 'Khan', 'Kim', 'King', 'Lee', 'Lin', 'Mensah', 'Mora',
+  'Nguyen', 'Okafor', 'Ortiz', 'Park', 'Patel', 'Price', 'Ramirez', 'Reed', 'Reyes', 'Rivera',
+  'Rossi', 'Santos', 'Shah', 'Singh', 'Stone', 'Tan', 'Torres', 'Tran', 'Wang', 'Young',
+];
+
+const interests = {
+  offline: ['closed storefronts after dark', 'point-and-shoot street photography', 'old signage on bus routes', 'neighborhood diners', 'photowalks in the rain'],
+  internet: ['internet archives and old fan sites', 'niche group chats', 'meme history', 'obsolete cameras and computers', 'the screen recording folder'],
+  music: ['local shows and small venues', 'old music magazines', 'making mixes for people', 'record shops', 'learning how to sample'],
+  design: ['zines and tiny websites', 'pixel art', 'weird typefaces', 'designing book covers', 'found posters and flyers'],
+  games: ['cozy co-op games', 'speedrun communities', 'handheld games', 'game soundtracks', 'the good parts of character creators'],
+  life: ['breakfast spots', 'imperfect houseplants', 'library trips', 'night buses', 'saving recipes from friends'],
+  world: ['how policy lands in everyday life', 'international reporting', 'public transit', 'local politics', 'community radio'],
+  tech: ['small web tools', 'open-source projects', 'repairing old laptops', 'creative coding', 'how new tech changes schools and work'],
+  science: ['night skies and star maps', 'space missions', 'weather and climate', 'science museums', 'how people explain research'],
+  culture: ['indie movies', 'comics and small press', 'style blogs', 'local theater', 'what people make outside work'],
+};
+
+const voices = [
+  'Curious, low-key and specific. Usually lowercase. Starts with what they actually noticed.',
+  'Warm and quick to ask a good follow-up. Casual punctuation and simple sentences.',
+  'Dry and observant. Likes one-line jokes but takes sincere questions seriously.',
+  'Direct, mildly skeptical and fair. Wants to understand what happened before reacting.',
+  'Thoughtful and visual. One concrete detail, occasional lowercase, rarely an emoji.',
+  'Enthusiastic about niche details. Friendly with strangers and easy to disagree with.',
+  'Plainspoken and reflective. Connects a news headline with something in daily life.',
+  'Chill and a little chaotic in casual threads. Clear and considerate when replying to someone.',
+];
+
+const contexts = [
+  'Mostly online after work.', 'Perpetually a stop away from missing the bus.', 'Keeps a running list of good finds.',
+  'Usually reads first and replies later.', 'Invites friends to things on short notice.', 'Posts between errands.',
+  'Takes screenshots for future self.', 'Always picks the window seat.', 'Probably listening to something.',
+  'Likes figuring out how things work.', 'Saves the best links for the group chat.', 'Still sends friends long voice notes.',
+  'Will spend an hour in the library.', 'Regular at a spot with outdoor seating.', 'Ends up outside if the weather allows it.',
+  'Asks people what they are working on.', 'Always has another tab open.', 'Finds most new things through other people.',
+];
+
+const topicIds = Object.keys(interests);
+const slug = value => value.toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
+
+for (let index = 0; bots.length < 1000; index++) {
+  const mixed = (Math.imul(index + 1, 2654435761) >>> 0);
+  const nameIndex = (index * 887 + 437) % (givenNames.length * familyNames.length);
+  const first = givenNames[nameIndex % givenNames.length];
+  const last = familyNames[Math.floor(nameIndex / givenNames.length)];
+  const primary = topicIds[mixed % topicIds.length];
+  const secondary = topicIds[(mixed % topicIds.length + 1 + ((mixed >>> 8) % 9)) % topicIds.length];
+  const detail = interests[primary][(mixed >>> 11) % interests[primary].length];
+  const extra = interests[secondary][(mixed >>> 18) % interests[secondary].length];
+  const context = contexts[(mixed >>> 4) % contexts.length];
+  bots.push({
+    id: 'u' + String(index + 1).padStart(4, '0'),
+    name: first + ' ' + last,
+    handle: slug(first) + '.' + slug(last),
+    avatar: mixed, art: 'illustrated', bot: true,
+    topics: [primary, secondary],
+    bio: detail[0].toUpperCase() + detail.slice(1) + ', ' + extra + '. ' + context,
+    voice: voices[(mixed >>> 14) % voices.length],
+    active: 0.35 + ((mixed >>> 16) % 56) / 100,
+    social: 0.25 + ((mixed >>> 22) % 66) / 100,
+  });
+}

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bots } from '../site/community.js';
 import {
-  alerts, botTurn, feed, getAccount, indexActivity, newState, publish, recordAction, toggleAction, trending,
+  alerts, communityWave, feed, getAccount, indexActivity, newState, publish, recordAction, toggleAction, trending,
 } from '../site/simulation.js';
 
 const now = Date.UTC(2026, 11, 10, 12);
@@ -41,12 +41,23 @@ test('engagement records drive feeds, alerts, bookmarks and reply counts', () =>
   assert.equal(indexActivity(state).get(post.id).bookmark.length, 0);
 });
 
-test('later rounds publish from the roster and trending excludes stale activity', () => {
+test('a population of 1,000 has stable distinct accounts and attributable activity', () => {
+  assert.equal(bots.length, 1000);
+  assert.equal(new Set(bots.map(bot => bot.id)).size, 1000);
+  assert.equal(new Set(bots.map(bot => bot.handle)).size, 1000);
+  assert.ok(bots.every(bot => bot.bio && bot.topics.length));
+
   const state = newState(now);
-  const initial = state.posts.length;
-  for (let count = 0; count < bots.length; count++) botTurn(state, { time: now, random: () => 0 });
-  assert.equal(state.posts.length, initial + bots.length);
-  assert.ok(state.posts.slice(initial).every(post => getAccount(post.author)?.bot));
+  const initial = state.actions.length;
+  communityWave(state, 24, { time: now, random: () => 0.45 });
+  assert.ok(state.actions.length > initial);
+  assert.ok(state.actions.slice(initial).every(action => getAccount(action.actor)?.bot));
+  const views = state.actions.filter(action => action.kind === 'view');
+  assert.equal(views.length, new Set(views.map(({ actor, target }) => actor + '/' + target)).size);
+});
+
+test('trending excludes stale activity', () => {
+  const state = newState(now);
   const result = trending(state, now);
   assert.ok(result.topics.length && result.posts.length);
   const totals = result.topics.reduce((sum, topic) => sum + topic.count, 0);

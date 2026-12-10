@@ -1,5 +1,6 @@
 import { bots, visitor, topics, starterPosts, drafts, replies, generalReplies } from './community.js';
 
+const starterBots = bots.slice(0, 15);
 const accounted = new Map([visitor, ...bots].map(account => [account.id, account]));
 const recentWindow = 24 * 60 * 60 * 1000;
 const topicByTag = new Map(topics.map(topic => [topic.tag.toLowerCase(), topic.id]));
@@ -81,13 +82,14 @@ function pickWeighted(items, weight, random) {
 
 function unusedDraft(state, bot, random) {
   const sent = new Set(state.posts.filter(post => post.author === bot.id).map(post => post.text));
-  return pick(drafts[bot.id].filter(([, text]) => !sent.has(text)), random);
+  return pick((drafts[bot.id] ?? []).filter(([, text]) => !sent.has(text)), random);
 }
 
-export function botTurn(state, { time = Date.now(), random = Math.random, seed = false } = {}) {
-  const bot = bots[state.turn++ % bots.length];
+export function botTurn(state, { time = Date.now(), random = Math.random, seed = false, readsOnly = false, actor = null } = {}) {
+  const turn = state.turn++;
+  const bot = actor ?? (seed ? starterBots[turn % starterBots.length] : bots[turn % bots.length]);
   if (random() > bot.active) return;
-  if (!seed && random() < 0.28) {
+  if (!seed && !readsOnly && random() < 0.28) {
     const draft = unusedDraft(state, bot, random);
     if (draft) {
       const [topic, text] = draft;
@@ -101,23 +103,24 @@ export function botTurn(state, { time = Date.now(), random = Math.random, seed =
   const available = state.posts.filter(post => post.author !== bot.id && !viewed.has(post.id) && post.time <= time);
   for (let scan = 0; scan < 2 && available.length; scan++) {
     const post = pickWeighted(available, item => {
-      const affinity = bot.topics.includes(item.topic) ? 2 : 1;
+      const affinity = bot.topics.includes(item.topic) ? 4 : 1;
       const familiarity = followed.has(item.author) ? 1.35 : 1;
-      const freshness = time - item.time < 20 * 60 * 1000 ? 1.6 : 1;
+      const age = Math.max(0, time - item.time) / 60000;
+      const freshness = 0.15 + 3 / (1 + age / 12);
       return affinity * familiarity * freshness * (item.parent ? 0.55 : 1);
     }, random);
     available.splice(available.indexOf(post), 1);
     recordAction(state, 'view', bot.id, post.id, time);
 
     const affinity = bot.topics.includes(post.topic);
-    if (random() < bot.social * (affinity ? 0.8 : 0.28)) {
+    if (random() < bot.social * (seed ? (affinity ? 0.8 : 0.28) : (affinity ? 0.30 : 0.04))) {
       recordAction(state, 'like', bot.id, post.id, time);
       if (random() < 0.22 && !post.parent) recordAction(state, 'repost', bot.id, post.id, time);
       if (random() < 0.16 && !followed.has(post.author)) {
         recordAction(state, 'follow', bot.id, post.author, time);
         followed.add(post.author);
       }
-      if (random() < (affinity ? 0.27 : 0.12) && !post.parent && post.author !== bot.id) {
+      if (seed && random() < (affinity ? 0.27 : 0.12) && !post.parent) {
         const prior = new Set(state.posts.filter(item => item.parent === post.id || item.author === bot.id).map(item => item.text));
         const words = (replies[post.topic] ?? generalReplies).filter(line => !prior.has(line));
         const text = pick(words, random);
@@ -139,6 +142,10 @@ export function newState(now = Date.now()) {
   for (let tick = 78; tick > 0; tick--) {
     botTurn(state, { time: now - tick * 2800, random, seed: true });
   }
+  for (let tick = 135; tick > 0; tick--) {
+    const account = bots[starterBots.length + Math.floor(random() * (bots.length - starterBots.length))];
+    botTurn(state, { time: now - tick * 800, random, actor: account, readsOnly: true });
+  }
   state.namespace = crypto.randomUUID();
   state.startedAt = now;
   return state;
@@ -146,7 +153,7 @@ export function newState(now = Date.now()) {
 
 export function feed(state, followingOnly = false) {
   const following = followTargets(state, visitor.id);
-  const posts = state.posts.filter(post => !post.parent);
+  const posts = state.posts.filter(post => !post.parent).sort((a, b) => b.time - a.time);
   const items = new Map();
   for (const post of posts) {
     if (!followingOnly || post.author === visitor.id || following.has(post.author)) {
@@ -163,6 +170,15 @@ export function feed(state, followingOnly = false) {
     if (!existing || action.time > existing.time) items.set(post.id, { post, time: action.time, reposter: action.actor });
   }
   return [...items.values()].sort((left, right) => right.time - left.time);
+}
+
+export function communityWave(state, count = 6, { time = Date.now(), random = Math.random } = {}) {
+  const pool = bots.slice();
+  for (let index = 0; index < count && pool.length; index++) {
+    const slot = Math.floor(random() * pool.length);
+    const [actor] = pool.splice(slot, 1);
+    botTurn(state, { time, random, actor, readsOnly: true });
+  }
 }
 
 function score(post, activity, now) {

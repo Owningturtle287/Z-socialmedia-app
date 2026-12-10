@@ -1,4 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
-  <rect width="48" height="48" rx="12" fill="#d0fa6b"/>
-  <path d="M15 13h21l-1.5 6L21 29h12l-1.5 6h-22l1.5-6L24.5 19h-11z" fill="#151a0e"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="tile" x2="0.85" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#222b1a"/>
+      <stop offset="1" stop-color="#111510"/>
+    </linearGradient>
+    <linearGradient id="flare" x1="0.2" x2="0.75" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#f2ffbb"/>
+      <stop offset=".48" stop-color="#d6fb75"/>
+      <stop offset="1" stop-color="#9de44e"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#tile)" stroke="#47593a" stroke-width="2"/>
+  <path d="M10 17v-3l4-4h4m28 44h4l4-4v-3" fill="none" stroke="#a8d46b" stroke-width="1.5" stroke-linecap="round" opacity=".57"/>
+  <path d="M20 15h31l-3 8-26 19h22l-3 8H13l-3-7 25-20H17z" fill="#6f9b37" opacity=".45"/>
+  <path d="M20 14h31l-3 8-26 19h22l-3 8H10l3-8 25-19H17z" fill="url(#flare)"/>
+  <path d="M17 22l33-8-2 8H17zm-4 19h31l-34 8z" fill="#f6ffda" opacity=".23"/>
+  <path d="M46 33h7m-3.5-3.5v7" stroke="#d6fb75" stroke-width="1.35" stroke-linecap="round"/>
 </svg>

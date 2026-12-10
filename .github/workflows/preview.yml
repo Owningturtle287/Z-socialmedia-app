@@ -5,13 +5,23 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '23 * * * *'
 
 permissions:
   contents: read
 
+concurrency:
+  group: z-preview-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      models: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,6 +29,12 @@ jobs:
           node-version: '22'
       - run: npm ci
       - run: npm test
+      - name: Refresh real headlines and bot posts
+        if: github.ref == 'refs/heads/main'
+        run: npm run news
+        env:
+          Z_PREVIOUS_WORLD: https://owningturtle287.github.io/Z-socialmedia-app/world.json
+          Z_MODELS_TOKEN: ${{ github.token }}
       - run: npm run build
       - uses: actions/upload-artifact@v4
         with:
