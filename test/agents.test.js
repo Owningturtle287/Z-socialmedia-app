@@ -23,7 +23,7 @@ test('a contextual turn includes the thread, the human follow-up and related sou
   assert.equal(context.verifiedHeadlines[0].id, headline.id);
 
   const generated = 'NASA’s headline mentions new telescope observations. The release is where I’d look for the images.';
-  const result = applyTurn(state, plan, { action: 'reply', target: target.id, text: generated, story: headline.id }, now + 200);
+  const result = applyTurn(state, plan, { text: generated, story: headline.id }, now + 200);
   assert.equal(result.post.text, generated);
   assert.equal(result.post.parent, target.id);
   assert.equal(result.post.source.id, headline.id);
